@@ -1,15 +1,11 @@
-from datetime import datetime, UTC
+from datetime import datetime, UTC, date
 
-from sqlalchemy import DateTime, ForeignKey, String
+from sqlalchemy import DateTime, ForeignKey, Integer, String, cast, extract, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.ext.hybrid import hybrid_property
 
 from app.core.db.base import int_pk
 from app.core.db.session import Base
-
-from typing import TYPE_CHECKING
-if TYPE_CHECKING:
-  from apps.products.models import Product
-
 
 class User(Base):
   __tablename__ = "users"
@@ -18,10 +14,37 @@ class User(Base):
   email: Mapped[str] = mapped_column(unique=True)
   hashed_password: Mapped[str]
   is_active: Mapped[bool] = mapped_column(default=True)
-  role: Mapped[str] = mapped_column(default="buyer") # "buyer" or "seller" or "admin"
+  name: Mapped[str]
+  surname: Mapped[str]
+  role: Mapped[str] = mapped_column(default="client") # "client" or "admin"
 
-  products: Mapped[list["Product"]] = relationship(back_populates="seller")
+  children: Mapped[list["Child"]] = relationship(back_populates="parent")
 
+class Child(Base):
+  __tablename__ = "children"
+
+  id: Mapped[int_pk]
+  parent_id: Mapped[int] = mapped_column(ForeignKey("users.id")) 
+  name: Mapped[str]
+  surname: Mapped[str]
+  birth_date: Mapped[date]
+  
+  parent: Mapped["User"] = relationship(back_populates="children")
+
+  @hybrid_property
+  def age(self) -> int:
+      """Расчет возраста на стороне Python."""
+      today = date.today()
+      return today.year - self.birth_date.year - (
+          (today.month, today.day) < (self.birth_date.month, self.birth_date.day)
+      )
+
+  @age.expression
+  def age(cls):
+      """Расчет возраста на стороне PostgreSQL."""
+      # func.age(cls.birth_date) возвращает интервал, extract('year', ...) берет полные годы.
+      # cast(..., Integer) нужен, так как extract в Postgres возвращает numeric/float.
+      return cast(extract("year", func.age(cls.birth_date)), Integer)
 
 class RefreshSession(Base):
   __tablename__ = "refresh_sessions"

@@ -64,17 +64,6 @@ async def get_current_user(
 CurrentUserDep = Annotated[User, Depends(get_current_user)]
 
 
-async def get_current_seller(current_user: CurrentUserDep) -> User:
-  """
-  Ограничивает доступ: только для пользователей с ролью 'seller'.
-  """
-  if current_user.role != "seller":
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only sellers can perform this action")
-  return current_user
-
-CurrentSellerDep = Annotated[User, Depends(get_current_seller)]
-
-
 async def get_current_admin(current_user: CurrentUserDep) -> User:
   """
   Ограничивает доступ: только для пользователей с ролью 'admin'.

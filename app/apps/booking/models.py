@@ -1,6 +1,6 @@
-from datetime import datetime
+from datetime import UTC, datetime
 
-from sqlalchemy import DateTime, String, Numeric, ForeignKey, func
+from sqlalchemy import DateTime, Enum, String, Numeric, ForeignKey, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from decimal import Decimal
 
@@ -9,25 +9,31 @@ from app.core.db.session import Base
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-  from apps.categories.models import Category
   from apps.users.models import User
+  from apps.services.models import UserService
 
 
-class Product(Base):
-  __tablename__ = "products"
+class BookingStatus(str, Enum):
+    PENDING = "pending"       # Забронировано клиентом, ждет подтверждения админа
+    CONFIRMED = "confirmed"   # Подтверждено админом (или перенесено и подтверждено)
+    COMPLETED = "completed"   # Занятие проведено (отметка админа)
+    CANCELLED = "cancelled"   # Отменено (занятие возвращается на баланс)
+
+class Booking(Base):
+  __tablename__ = "bookings"
 
   id: Mapped[int_pk]
-  name: Mapped[str] = mapped_column(String(100)) # Здесь у нас: nullable=False
-  description: Mapped[str | None] = mapped_column(String(500)) # Здесь у нас: nullable=True
-  price: Mapped[Decimal] = mapped_column(Numeric(10, 2)) # Здесь у нас: nullable=False
-  image_url: Mapped[str | None] = mapped_column(String(200)) # Здесь у нас: nullable=True
-  stock: Mapped[int] # Здесь у нас: mapped_column(Integer, nullable=False)
-  is_active: Mapped[bool] = mapped_column(default=True) # Здесь у нас: Boolean, nullable=False
-  category_id: Mapped[int] = mapped_column(ForeignKey("categories.id")) # Здесь у нас: nullable=False
-  seller_id: Mapped[int] = mapped_column(ForeignKey("users.id")) # Здесь у нас: nullable=False
-  created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now()) # Здесь у нас: nullable=False
-  updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now()) # Здесь у нас: nullable=False
+  user_service_id: Mapped[int] = mapped_column(ForeignKey("user_services.id"))
+  
+  # Дата и время, на которое клиент записался (админ может её поменять)
+  scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+  
+  status: Mapped[BookingStatus] = mapped_column(
+      Enum(BookingStatus), 
+      default=BookingStatus.PENDING
+  )
+  
+  # Опционально: комментарий клиента при записи или заметка админа при переносе
+  notes: Mapped[str | None] = mapped_column(String(500), default=None)
 
-  category: Mapped["Category"] = relationship(back_populates="products") # Здесь у нас: "Category"
-  seller: Mapped["User"] = relationship(back_populates="products") # Здесь у нас: "User"
-  # параметры которые я указал в комментариях можно указать явно
+  user_service: Mapped["UserService"] = relationship(back_populates="bookings")

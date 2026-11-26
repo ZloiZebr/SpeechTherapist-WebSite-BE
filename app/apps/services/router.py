@@ -1,11 +1,12 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 # Поправьте пути импорта под структуру вашего проекта:
+from app.apps.users.dependencies import CurrentAdminDep
 from app.core.db.dependencies import AsyncSessionDep
 from apps.users.models import User
 from .models import BaseService, UserService
@@ -14,6 +15,7 @@ from .schemas import (
     BaseServiceCreate,
     BaseServiceResponse,
     BaseServiceUpdate,
+    BaseServiceFullUpdate,
     UserServiceResponse,
     BaseServicesFilterParams,
 )
@@ -26,25 +28,20 @@ router = APIRouter(prefix="/services", tags=["Услуги"])
 
 
 #создание базовой услуги админом
-#защищенный эндпоинт.
+#защищенный эндпоинт. (только админ)
 @router.post("/base",status_code=status.HTTP_201_CREATED)
-async def create_base_service(
-    data: BaseServiceCreate,
-    db: AsyncSessionDep,
-)-> BaseServiceResponse:
+async def create_base_service(data: BaseServiceCreate, db: AsyncSessionDep, _: CurrentAdminDep)-> BaseServiceResponse:
     new_service = BaseService(**data.model_dump())
     db.add(new_service)
     await db.commit()
     await db.refresh(new_service)
     return new_service
 
+
 #получение базовых услуг (при необходимости активные или неактивные)
 #публичный эндпоинт
-@router.get("/base-services")
-async def get_all_base_services(
-    db:AsyncSessionDep,
-    params: Annotated[BaseServicesFilterParams, Depends()],
-)-> list[BaseServiceResponse]:
+@router.get("/base")
+async def get_all_base_services(db:AsyncSessionDep, params: Annotated[BaseServicesFilterParams, Depends()])-> list[BaseServiceResponse]:
     filters = []
     if params.is_active is not None:
       filters.append(BaseService.is_active == params.is_active)
@@ -56,34 +53,134 @@ async def get_all_base_services(
     return result.all()
 
 
+#получение базовой услуги по id  только активные.
+#публичный эндпоинт
+@router.get("/base/{service_id}")
+async def get_base_service_by_id(service_id: int,db:AsyncSessionDep)-> BaseServiceResponse:
+    base_service_db = await db.scalar(
+        select(BaseService).where(
+            BaseService.id == service_id,
+            BaseService.is_active == True
+       )
+    )
+    if not base_service_db:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base service is not found")
+    return base_service_db
 
 
+#удаление базовой услуги по id
+#защищенный эндпоинт (только админ)
+@router.delete("/base/{service_id}")
+async def delete_base_service(service_id: int, db: AsyncSessionDep, current_user: CurrentAdminDep, _: CurrentAdminDep) -> dict:
+    """
+    Удаляет базовую услугу по его ID (делает неактивной), если пользователь администратор.
+    """
+    base_service_db = await db.scalar(
+        select(BaseService).where(
+            BaseService.id == service_id,
+            BaseService.is_active == True
+        )
+    ) 
+    if base_service_db is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base service is not found  or inactive")
 
-# @router.patch(
-#     "/base/{service_id}",
-#     response_model=BaseServiceResponse,
-#     summary="Обновить базовую услугу (для админа)",
-# )
+    base_service_db.is_active = False
+    await db.commit()
+    return {"status": "success", "message": "Base service marked as inactive"}
+
+
+#полное обновление базовой услуги по id
+#защищенный эндпоинт (только админ)
+@router.put("/base/{product_id}")
+async def update_product(
+    service_id: int,
+    base_service_full_update: BaseServiceFullUpdate,
+    db: AsyncSessionDep,
+    _: CurrentAdminDep
+) -> BaseServiceResponse:
+    """
+    Обновляет базовую услугу по ее ID.
+    """
+    base_service_db = await db.scalar(
+        select(BaseService).where(
+            BaseService.id == service_id
+        )
+    )
+    if base_service_db is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Base service is not found")
+
+    await db.execute(
+        update(BaseService).where(
+        BaseService.id == service_id
+        ).values(**base_service_full_update.model_dump())
+    )
+    await db.commit()
+    await db.refresh(base_service_db)
+    return base_service_db
+
+# ДОДЕЛАТЬ ЧАСТИЧНОЕ ОБНОВЛЕНИЕ
+#частичное обновление базовой услуги по id
+#защищенный эндпоинт (только админ)
+# @router.patch("/base/{service_id}")
 # async def update_base_service(
 #     service_id: int,
-#     data: BaseServiceUpdate,
+#     base_service_update: BaseServiceUpdate,
 #     db: AsyncSessionDep,
-# ):
-#     service = await db.get(BaseService, service_id)
+#     _: CurrentAdminDep
+# ) -> BaseServiceResponse:
+
+#     service = await db.scalar(
+#     select(BaseService).where(
+#       BaseService.id == service_id,
+#       BaseService.is_active == True
+#     )
+#   )
 #     if not service:
 #         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Базовая услуга не найдена")
-
-#     for key, value in data.model_dump(exclude_unset=True).items():
-#         setattr(service, key, value)
 
 #     await db.commit()
 #     await db.refresh(service)
 #     return service
 
 
-# # ==========================================
-# # ЭНДПОИНТЫ ДЛЯ УСЛУГ ПОЛЬЗОВАТЕЛЕЙ
-# # ==========================================
+# ==========================================
+# ЭНДПОИНТЫ ДЛЯ УСЛУГ ПОЛЬЗОВАТЕЛЕЙ
+# ==========================================
+
+# добавление услуги зарегистрированным пользователем самостоятельно
+#защищенный эндпоинт
+
+@router.post("/user", status_code=status.HTTP_201_CREATED)
+async def create_product(
+  add_service_to_user: AddUserService,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep
+) -> UserServiceResponse:
+  """
+  Добавляет базовую услугу зарегистрированному пользователю.
+  """
+  user_service_db = await db.scalar(
+        select(BaseService).where(
+              BaseService.id == AddUserService.service_id,
+              BaseService.is_active == True
+          )
+  )
+  if user_service_db is None:
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Base service is not found or inactive")
+
+  new_user_service_db = AddUserService(
+      **add_service_to_user.model_dump(),
+        fixed_price=user_service_db.price,
+        total_quantity=user_service_db.quantity,
+        remaining_quantity= user_service_db.quantity,
+        user_id=current_user.id)
+  db.add(new_user_service_db)
+  await db.commit()
+  return new_user_service_db
+
+
+# добавление услуги админом вручную порльзователю
+#защищенный эндпоинт
 
 # @router.post(
 #     "/user",

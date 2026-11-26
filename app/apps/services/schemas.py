@@ -6,22 +6,39 @@ from decimal import Decimal
 from typing import Annotated, Literal
 
 
-class CreateBaseService(BaseModel):
+class BaseServiceCreate(BaseModel):
   """
   Модель для создания базовой предоставляемой услуги.
+  """
+  name: Annotated[str, Field(
+    min_length=3,
+    max_length=100,
+    description="Название услуги (3-100 символов)"
+  )]
+  description: Annotated[str, Field(description="Описание услуги")]
+  price: Annotated[Decimal, Field(description="Цена услуги в рублях", gt=0, decimal_places=2)]
+  time: Annotated[int, Field(description="Продолжительность оказания услуги в минутах")]
+  quantity: Annotated[int, Field(ge=0,description="По умолчанию = 1, для абонементов указать количество услуг в абонементе")]
+  is_active: Annotated[bool, Field(description="Доступность услуги")]
+
+  model_config = ConfigDict(from_attributes=True)
+
+class BaseServiceResponse(BaseModel):
+  """
+  Модель для  ответа с данными базовой предоставляемой услуги.
   """
   id: Annotated[int, Field(description="Уникальный идентификатор услуги")]
   name: Annotated[str, Field(description="Наименование услуги")]
   description: Annotated[str, Field(description="Описание услуги")]
   price: Annotated[Decimal, Field(description="Цена услуги в рублях", gt=0, decimal_places=2)]
   time: Annotated[int, Field(description="Продолжительность оказания услуги в часах")]
-  quantity: Annotated[int, Field(description="По умолчанию = 1, для абонементов указать количество услуг в абонементе")]
+  quantity: Annotated[int, Field(gt=0,description="По умолчанию = 1, для абонементов указать количество услуг в абонементе")]
   is_active: Annotated[bool, Field(description="Доступность услуги")]
 
   model_config = ConfigDict(from_attributes=True)
 
-BaseServiceResponse = CreateBaseService #Модель для создания базовой предоставляемой услуги.
-BaseServiceFullUpdate = CreateBaseService #Модель для создания базовой предоставляемой услуги.
+BaseServiceFullUpdate = BaseServiceCreate #Модель для полного обновления базовой предоставляемой услуги.
+BaseServiceUpdate = BaseServiceCreate #Модель для частичного обновления базовой предоставляемой услуги.
 
 class AddUserService(BaseModel):
     """
@@ -34,6 +51,8 @@ class AddUserService(BaseModel):
         Field(default=None, description="Дата заключения договора (опционально, по умолчанию — текущее время)")
     ]
 
+
+
 class UserServiceResponse(BaseModel):
     """
     Схема для ответа имеющихся услуг пользователя.
@@ -43,7 +62,7 @@ class UserServiceResponse(BaseModel):
     service_id: Annotated[int, Field(description="Уникальный идентификатор базовой услуги")]
     purchased_at: Annotated[date, Field(description="Дата заключения договора")]
     fixed_price: Annotated[Decimal, Field(description="Зафиксированная стоимость услуги")]
-    total_quantity: Annotated[int, Field(description="Общее количество занятий по услуге")]
+    total_quantity: Annotated[int, Field(gt=0,description="Общее количество занятий по услуге")]
     remaining_quantity: Annotated[int, Field(description="Доступный остаток занятий")]
 
     model_config = ConfigDict(from_attributes=True)
@@ -51,5 +70,5 @@ class UserServiceResponse(BaseModel):
 class BaseServicesFilterParams(BaseModel):
   is_active: Annotated[
     bool | None,
-    Query(description="true — только активные услуги, false — недостиупные услуги")
+    Query(description="true — только активные услуги, false — недоступные услуги")
   ] = None

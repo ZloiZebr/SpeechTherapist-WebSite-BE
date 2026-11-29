@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
-
-from sqlalchemy import DateTime, Enum, String, Numeric, ForeignKey, func
+from enum import Enum
+from sqlalchemy import DateTime, Enum as SQLEnum, String, Numeric, ForeignKey, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from decimal import Decimal
 
@@ -29,7 +29,7 @@ class Booking(Base):
   scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
   
   status: Mapped[BookingStatus] = mapped_column(
-      Enum(BookingStatus), 
+      SQLEnum(BookingStatus), 
       default=BookingStatus.PENDING
   )
   

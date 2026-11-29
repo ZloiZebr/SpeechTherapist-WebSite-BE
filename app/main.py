@@ -1,19 +1,20 @@
 from fastapi import FastAPI
 
 # from app.apps.categories.router import router as categories_router
-# from app.apps.products.router import router as products_router
+from app.apps.services.router import router as services_router
 from app.apps.users.router import router as users_router
 
 
 # Создаём приложение FastAPI
 app = FastAPI(
   title="SpeechTherapist Darya Nikittseva Site",
-  version="1.0.0",
+  version="0.0.1",
 )
 
 # Подключаем маршруты категорий и товаров
 # app.include_router(categories_router)
 # app.include_router(products_router)
+app.include_router(services_router)
 app.include_router(users_router)
 
 

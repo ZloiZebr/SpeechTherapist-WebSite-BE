@@ -8,8 +8,8 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from alembic import context
 
 # сюда надо будет добавить все мои модели!!
-from app.apps.categories import models as categories_models
-from app.apps.products import models as products_models
+from app.apps.booking import models as booking_models
+from app.apps.services import models as services_models
 from app.apps.users import models as users_models
 from app.core.config import settings # Импортируем готовый объект настроек
 # Модели будут созданы в памяти и будут автоматически зарегистрированы в объекте Base.metadata.

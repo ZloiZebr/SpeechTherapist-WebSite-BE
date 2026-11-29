@@ -6,9 +6,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 # Поправьте пути импорта под структуру вашего проекта:
-from app.apps.users.dependencies import CurrentAdminDep
+from app.apps.users.dependencies import CurrentAdminDep, CurrentUserDep
 from app.core.db.dependencies import AsyncSessionDep
-from apps.users.models import User
+from app.apps.users.models import User
 from .models import BaseService, UserService
 from .schemas import (
     AddUserService,
@@ -20,7 +20,7 @@ from .schemas import (
     BaseServicesFilterParams,
 )
 
-router = APIRouter(prefix="/services", tags=["Услуги"])
+router = APIRouter(prefix="/services", tags=["services"])
 
 
 

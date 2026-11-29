@@ -6,15 +6,15 @@ from sqlalchemy import func, select, update
 
 from app.apps.users.dependencies import CurrentSellerDep
 from app.core.db.dependencies import AsyncSessionDep
-from app.apps.categories.models import Category
-from app.apps.products.models import Product
-from app.apps.products.schemas import (
-  ProductCreate,
-  ProductFilterParams,
-  ProductFullUpdate,
-  ProductList,
-  ProductResponse,
-)
+# from app.apps.categories.models import Category
+# from app.apps.products.models import Product
+# from app.apps.products.schemas import (
+#   ProductCreate,
+#   ProductFilterParams,
+#   ProductFullUpdate,
+#   ProductList,
+#   ProductResponse,
+# )
 
 # Создаём маршрутизатор для товаров
 router = APIRouter(

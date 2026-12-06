@@ -1,8 +1,8 @@
-"""Создание моделей Booking Users Services
+"""Создание таблиц дома
 
-Revision ID: 341c802a8017
+Revision ID: c01c6106dac6
 Revises: 
-Create Date: 2026-11-29 20:09:19.464544
+Create Date: 2026-12-06 13:15:00.072617
 
 """
 from typing import Sequence, Union
@@ -12,7 +12,7 @@ import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
-revision: str = '341c802a8017'
+revision: str = 'c01c6106dac6'
 down_revision: Union[str, Sequence[str], None] = None
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None

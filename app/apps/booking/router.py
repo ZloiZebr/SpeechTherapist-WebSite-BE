@@ -1,254 +1,248 @@
-from decimal import Decimal
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, select, update
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
-from app.apps.users.dependencies import CurrentSellerDep
-from app.core.db.dependencies import AsyncSessionDep
-# from app.apps.categories.models import Category
-# from app.apps.products.models import Product
-# from app.apps.products.schemas import (
-#   ProductCreate,
-#   ProductFilterParams,
-#   ProductFullUpdate,
-#   ProductList,
-#   ProductResponse,
-# )
-
-# Создаём маршрутизатор для товаров
-router = APIRouter(
-  prefix="/products",
-  tags=["products"],
+from app.apps.booking.models import Booking, BookingStatus
+from app.apps.booking.dependencies import GetOwnBookingDep, get_own_user_service
+from app.apps.working_days.models import WorkingDay
+from app.apps.working_days.utils import day_bounds, TZ
+from app.apps.booking.schemas import (
+  BookingCreate,
+  BookingResponse,
+  BookingStatusUpdate,
+  BookingUpdate,
+  BookingsFilterParams,
 )
+from app.apps.services.models import UserService
+from app.apps.users.dependencies import CurrentUserDep, CurrentAdminDep
+from app.core.db.dependencies import AsyncSessionDep
 
 
-@router.get("")
-async def get_products(
-  db: AsyncSessionDep,
-  params: Annotated[ProductFilterParams, Depends()], # FastAPI видит Depends(), заходит в нашу Pydantic-схему и смотрит на её поля, видит там Query, и берет их из URL.
-) -> ProductList:
-  """
-  Возвращает список всех товаров с поддержкой фильтров, пагинации и поиска.
-  """
-  # Формируем список фильтров
-  filters = [Product.is_active == True, Category.is_active == True]
-
-  if params.category_id is not None:
-    filters.append(Product.category_id == params.category_id)
-  if params.search is not None:
-    search_value = params.search.strip()
-    if search_value:
-      filters.append(Product.name.icontains(search_value) | Product.description.icontains(search_value)) # Можно так: filters.append(ProductModel.name.ilike(f"%{search_value}%"))
-  # Не все СУБД поддерживают ILIKE, более универсальный подход:
-  # if params.search is not None:
-  #   search_value = params.search.strip().lower()
-  #   if search_value:
-  #     filters.append(func.lower(ProductModel.name).contains(search_value)) # Можно так: filters.append(func.lower(ProductModel.name).like(f"%{search_value}%"))
-  if params.min_price is not None:
-    filters.append(Product.price >= params.min_price)
-  if params.max_price is not None:
-    filters.append(Product.price <= params.max_price)
-  if params.in_stock is not None:
-    filters.append(Product.stock > 0 if params.in_stock else Product.stock == 0)
-  if params.seller_id is not None:
-    filters.append(Product.seller_id == params.seller_id)
-
-  # Подсчёт общего количества с учётом фильтров
-  total_stmt = (
-    select(func.count())
-    .select_from(Product)
-    .join(Category)
-    .where(*filters)
-  )
-  total = await db.scalar(total_stmt)
-
-  # Формируем логику сортировки
-  if params.sort_by_date == "oldest":
-    sort_order = Product.created_at.asc() # Можно без .asc()
-  elif params.sort_by_date == "newest":
-    sort_order = Product.created_at.desc()
-  else:
-    # Если в URL ничего не передали (None)
-    sort_order = Product.id.asc() # Можно без .asc() # Можно указать .desc() - обычно в магазинах ID тоже по убыванию (новое сверху)
-
-  # Выборка товаров с фильтрами и пагинацией
-  products_stmt = (
-    select(Product)
-    .join(Category)
-    .where(*filters)
-    .order_by(sort_order)
-    .offset((params.page - 1) * params.page_size)
-    .limit(params.page_size)
-  )
-  items = (await db.scalars(products_stmt)).all()
-  return {
-    "items": items,
-    "total": total,
-    "page": params.page,
-    "page_size": params.page_size,
-  }
-
-
-@router.get("/my")
-async def get_my_products(
-  current_seller: CurrentSellerDep,
-  db: AsyncSessionDep
-) -> list[ProductResponse]:
-  """
-  Возвращает список всех товаров текущего пользователя (включая неактивные).
-  """
-  return (
-    await db.scalars(
-      select(Product)
-      .where(Product.seller_id == current_seller.id)
-    )
-  ).all()
-
+router = APIRouter(
+  prefix="/bookings",
+  tags=["bookings"]
+)
+# ---------- Клиентские эндпоинты ----------
 
 @router.post("", status_code=status.HTTP_201_CREATED)
-async def create_product(
-  product_create: ProductCreate,
+async def create_booking(
+  booking_create: BookingCreate,
+  user: CurrentUserDep,
   db: AsyncSessionDep,
-  current_seller: CurrentSellerDep
-) -> ProductResponse:
+) -> BookingResponse:
   """
-  Создаёт новый товар, привязанный к текущему пользователю.
+  Бронирует время в рабочем дне под выбранную услугу.
+  Занимает интервал: занятие + перерыв после него.
   """
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == product_create.category_id,
-      Category.is_active == True
+  user_service_db = await db.scalar(
+    select(UserService)
+    .options(selectinload(UserService.service))
+    .where(
+      UserService.user_id == user.id,
+      UserService.service_id == booking_create.service_id,
+      UserService.remaining_quantity > 0,
+    )
+    .order_by(UserService.purchased_at.desc())
+  )
+  if user_service_db is None:
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="У этой услуги нет абонемента с занятиями")
+
+  working_day_db = await db.scalar(
+    select(WorkingDay).where(
+      WorkingDay.id == booking_create.working_day_id,
+      WorkingDay.is_active,
     )
   )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
+  if working_day_db is None:
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Рабочий день не найден")
 
-  new_product_db = Product(**product_create.model_dump(), seller_id=current_seller.id)
-  db.add(new_product_db)
+  day_start, day_end = day_bounds(working_day_db)
+
+  occupied = timedelta(minutes=user_service_db.service.quantity_minutes) + timedelta(minutes=working_day_db.break_minutes)
+  
+  # клиент прислал наивное локальное время — помечаем зоной проекта
+  scheduled_at = booking_create.scheduled_at.replace(tzinfo=TZ) if booking_create.scheduled_at.tzinfo is None else booking_create.scheduled_at.astimezone(TZ)
+
+  end_at = scheduled_at + occupied
+
+  if scheduled_at < day_start or end_at > day_end:
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Время вне рабочего дня или занятие не помещается")
+  if scheduled_at < datetime.now(TZ):
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нельзя бронировать прошедшее время")
+
+  overlap = await db.scalar(
+    select(Booking).where(
+      Booking.working_day_id == working_day_db.id,
+      Booking.status.in_([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
+      Booking.scheduled_at < end_at,
+      Booking.end_at > scheduled_at,
+    )
+  )
+  if overlap is not None:
+    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Это время уже занято")
+
+  db_new_booking = Booking(
+    user_service_id=user_service_db.id,
+    working_day_id=working_day_db.id,
+    scheduled_at=scheduled_at,
+    end_at=end_at,
+  )
+  user_service_db.remaining_quantity -= 1
+  db.add(db_new_booking)
   await db.commit()
-  return new_product_db
-# Для 37-38 стр. кода:
-# Механизм кэширования (use_cache=True)
-# Когда FastAPI видит, что несколько зависимостей в одном запросе ссылаются на один и тот же get_async_db, он делает следующее:
-# Вызывает get_async_db в первый раз, получает сессию и сохраняет её в «словарь-кэш» текущего запроса.
-# Когда следующая функция (например, наш эндпоинт) просит ту же зависимость, FastAPI просто берет её из этого кэша и отдает ту же самую сессию.
-# По умолчанию параметр use_cache в Depends всегда равен True
+  return db_new_booking
 
 
-@router.get("/category/{category_id}")
-async def get_products_by_category(
-  category_id: int,
-  db: AsyncSessionDep
-) -> list[ProductResponse]:
-  """
-  Возвращает список товаров в указанной категории по её ID.
-  """
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == category_id,
-      Category.is_active == True
-    )
-  )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found or inactive")
-
-  products_db = (
-    await db.scalars(
-      select(Product).where(
-        Product.category_id == category_id,
-        Product.is_active == True
-      )
-    )
-  ).all()
-  return products_db
-
-
-@router.get("/{product_id}")
-async def get_product(
-  product_id: int,
-  db: AsyncSessionDep
-) -> ProductResponse:
-  """
-  Возвращает детальную информацию о товаре по его ID.
-  """
-  product_db = await db.scalar(
-    select(Product).where(
-      Product.id == product_id,
-      Product.is_active == True
-    )
-  )
-  if product_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found or inactive")
-
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == product_db.category_id,
-      Category.is_active == True
-    )
-  )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
-
-  return product_db
-
-
-@router.put("/{product_id}")
-async def update_product(
-  product_id: int,
-  product_full_update: ProductFullUpdate,
+@router.get("/me")
+async def get_my_bookings(
+  filters: Annotated[BookingsFilterParams, Query()],
+  user: CurrentUserDep,
   db: AsyncSessionDep,
-  current_seller: CurrentSellerDep
-) -> ProductResponse:
+) -> list[BookingResponse]:
   """
-  Обновляет товар по его ID, если он принадлежит текущему пользователю.
+  Возвращает бронирования текущего пользователя с фильтрацией по статусу и датам.
   """
-  product_db = await db.scalar(
-    select(Product).where(
-      Product.id == product_id,
-      Product.is_active == True
-    )
+  stmt = (
+    select(Booking)
+    .join(UserService, Booking.user_service_id == UserService.id)
+    .where(UserService.user_id == user.id)
+    .order_by(Booking.scheduled_at)
   )
-  if product_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
-  if product_db.seller_id != current_seller.id:
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only update your own products")
+  if filters.status is not None:
+    stmt = stmt.where(Booking.status == filters.status)
+  if filters.scheduled_after is not None:
+    stmt = stmt.where(Booking.scheduled_at >= filters.scheduled_after)
+  if filters.scheduled_before is not None:
+    stmt = stmt.where(Booking.scheduled_at <= filters.scheduled_before)
 
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == product_full_update.category_id,
-      Category.is_active == True
-    )
-  )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
+  bookings = (await db.scalars(stmt)).all()
+  return list(bookings)
 
-  await db.execute(
-    update(Product).where(
-      Product.id == product_id
-    ).values(**product_full_update.model_dump())
-  )
+
+@router.get("/{booking_id}")
+async def get_booking(
+  booking: GetOwnBookingDep,
+) -> BookingResponse:
+  """Возвращает данные конкретного бронирования текущего пользователя."""
+  return booking
+
+
+@router.patch("/{booking_id}")
+async def update_booking(
+  booking_update: BookingUpdate,
+  booking: GetOwnBookingDep,
+  db: AsyncSessionDep,
+) -> BookingResponse:
+  """
+  Переносит время занятия или меняет комментарий.
+  Доступно только для броней в статусе pending.
+  """
+  if booking.status != BookingStatus.PENDING:
+    raise HTTPException(
+      status_code=status.HTTP_409_CONFLICT,
+      detail="Переносить можно только брони в статусе pending",
+    )
+
+  if booking_update.scheduled_at is not None:
+    booking.scheduled_at = booking_update.scheduled_at
+  if booking_update.notes is not None:
+    booking.notes = booking_update.notes
+
   await db.commit()
-  await db.refresh(product_db)
-  return product_db
+  return booking
 
 
-@router.delete("/{product_id}")
-async def delete_product(product_id: int, db: AsyncSessionDep, current_seller: CurrentSellerDep) -> dict:
+@router.delete("/{booking_id}", status_code=status.HTTP_200_OK)
+async def cancel_booking(
+  booking: GetOwnBookingDep,
+  db: AsyncSessionDep,
+) -> dict:
   """
-  Удаляет товар по его ID, если он принадлежит текущему пользователю.
+  Отменяет бронирование клиента не позднее чем за 24 часа до начала занятия.
+  Занятие возвращается на баланс услуги.
   """
-  product_db = await db.scalar(
-    select(Product).where(
-      Product.id == product_id,
-      Product.is_active == True
+  if booking.status in (BookingStatus.COMPLETED, BookingStatus.CANCELLED):
+    raise HTTPException(
+      status_code=status.HTTP_409_CONFLICT,
+      detail="Эту бронь уже нельзя отменить",
     )
-  )
-  if product_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found or inactive")
-  if product_db.seller_id != current_seller.id:
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only delete your own products")
 
-  product_db.is_active = False # Можно так: db.execute(update(Product).where(Product.id == product_id).values(is_active=False))
+  if booking.scheduled_at <= datetime.now(UTC) + timedelta(hours=24):
+    raise HTTPException(
+      status_code=status.HTTP_409_CONFLICT,
+      detail="Отменить занятие можно не позднее чем за 24 часа до его начала",
+    )
+
+  booking.status = BookingStatus.CANCELLED
+  # Возвращаем занятие на баланс — в той же транзакции, что и смена статуса
+  booking.user_service.remaining_quantity += 1
+
   await db.commit()
-  return {"status": "success", "message": "Product marked as inactive"}
+  return {"detail": "Бронирование отменено, занятие возвращено на баланс"}
+
+
+# ---------- Админские эндпоинты ----------
+
+@router.get("", status_code=status.HTTP_200_OK)
+async def get_all_bookings(
+  filters: Annotated[BookingsFilterParams, Query()],
+  admin: CurrentAdminDep,
+  db: AsyncSessionDep,
+) -> list[BookingResponse]:
+  """
+  Возвращает все бронирования (расписание) с фильтрацией по статусу и датам.
+  Доступно только администратору.
+  """
+  stmt = select(Booking).order_by(Booking.scheduled_at)
+  if filters.status is not None:
+    stmt = stmt.where(Booking.status == filters.status)
+  if filters.scheduled_after is not None:
+    stmt = stmt.where(Booking.scheduled_at >= filters.scheduled_after)
+  if filters.scheduled_before is not None:
+    stmt = stmt.where(Booking.scheduled_at <= filters.scheduled_before)
+
+  bookings = (await db.scalars(stmt)).all()
+  return list(bookings)
+
+
+@router.patch("/{booking_id}/status")
+async def change_booking_status(
+  booking_id: int,
+  status_update: BookingStatusUpdate,
+  admin: CurrentAdminDep,
+  db: AsyncSessionDep,
+) -> BookingResponse:
+  """
+  Меняет статус бронирования (подтверждение, отметка о проведении, отмена).
+  Отмена админом тоже возвращает занятие на баланс.
+  """
+  booking = await db.get(Booking, booking_id)
+  if booking is None:
+    raise HTTPException(
+      status_code=status.HTTP_404_NOT_FOUND,
+      detail="Бронирование не найдено",
+    )
+
+  # Запрещаем бессмысленные переходы статусов
+  allowed_transitions = {
+    BookingStatus.PENDING: {BookingStatus.CONFIRMED, BookingStatus.CANCELLED},
+    BookingStatus.CONFIRMED: {BookingStatus.COMPLETED, BookingStatus.CANCELLED},
+    BookingStatus.COMPLETED: set(),
+    BookingStatus.CANCELLED: set(),
+  }
+  if status_update.status not in allowed_transitions[booking.status]:
+    raise HTTPException(
+      status_code=status.HTTP_409_CONFLICT,
+      detail=f"Недопустимый переход статуса {booking.status.value} -> {status_update.status.value}",
+    )
+
+  if status_update.status == BookingStatus.CANCELLED:
+    booking.user_service.remaining_quantity += 1
+
+  booking.status = status_update.status
+  await db.commit()
+  return booking

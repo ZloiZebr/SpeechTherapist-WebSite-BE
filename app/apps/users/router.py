@@ -3,13 +3,13 @@ from typing import Annotated
 import jwt
 from fastapi import APIRouter, Body, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
-from app.apps.users.auth import authenticate_user, create_access_token, create_refresh_token, hash_password
-from app.apps.users.dependencies import CurrentUserDep
+from app.apps.users.auth import authenticate_user, create_access_token, create_refresh_token, hash_password, verify_password
+from app.apps.users.dependencies import CurrentAdminDep, CurrentUserDep 
 from app.core.db.dependencies import AsyncSessionDep
 from app.apps.users.models import RefreshSession, User
-from app.apps.users.schemas import UserCreate, UserResponse
+from app.apps.users.schemas import AdminRoleUpdate, UserCreate, UserResponse,UserProfileUpdate, PasswordChange
 from app.core.config import settings
 
 router = APIRouter(
@@ -21,28 +21,22 @@ router = APIRouter(
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_user(user_create: UserCreate, db: AsyncSessionDep) -> UserResponse:
   
-  # Регистрирует нового пользователя с ролью 'client'.
+  """ Регистрирует нового пользователя с ролью 'client'."""
 
-  # Проверка уникальности email
-  # Это нужно для того, чтобы вернуть клиенту сообщение с текстом ошибки, почему не прошла регистрация. В ином случае будет просто код ошибки 500 в бэкенде и пользователь даже не поймет почему ошибка при регистрации.
-  # Для email: Mapped[str] = mapped_column(unique=True) создаётся индекс, поэтому запрос будет быстрый
+
   db_existing_user = await db.scalar(
     select(User).where(User.email == user_create.email)
   )
   if db_existing_user is not None:
     raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
-  # Можно так:
-  # if await db.scalar(
-  #   select(
-  #     exists().where(User.email == user_create.email)
-  #   )
-  # ):
-
-  # Создание объекта пользователя с хешированным паролем
+  
+    # Создание объекта пользователя с хешированным паролем
   db_new_user = User(
     email=user_create.email,
     hashed_password=hash_password(user_create.password.get_secret_value()),
-    role=user_create.role
+    name=user_create.name, 
+    surname=user_create.surname,
+    role="client"
   )
 
   # Добавление в сессию и сохранение в БД
@@ -187,3 +181,133 @@ async def logout(
 @router.get('/me')
 async def get_my_info(user: CurrentUserDep) -> UserResponse:
   return user
+
+# эндпоинт создания пового пользователя с правами администратора:
+@router.post("/admins", status_code=status.HTTP_201_CREATED)
+async def create_admin(
+  user_create: UserCreate,  
+  _: CurrentAdminDep,
+  db: AsyncSessionDep,
+) -> UserResponse:
+  """
+  Создаёт нового пользователя с ролью 'admin'. Доступно только администраторам.
+  """
+  existing = await db.scalar(select(User).where(User.email == user_create.email))
+  if existing is not None:
+    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
+
+  db_new_user = User(
+    email=user_create.email,
+    hashed_password=hash_password(user_create.password.get_secret_value()),
+    name=user_create.name,
+    surname=user_create.surname,
+    role="admin",
+  )
+  db.add(db_new_user)
+  await db.commit()
+  return db_new_user
+
+# изменение роли существующего пользователя на админа
+@router.patch("/{user_id}/role", status_code=status.HTTP_200_OK)
+async def update_user_role(
+  user_id: int,
+  role_update: AdminRoleUpdate,
+  _: CurrentAdminDep,
+  db: AsyncSessionDep,
+) -> UserResponse:
+  """
+  Назначает или снимает роль администратора. Доступно только администраторам.
+  """
+  user = await db.get(User, user_id)
+  if user is None:
+    raise HTTPException(
+      status_code=status.HTTP_404_NOT_FOUND,
+      detail="Пользователь не найден",
+    )
+
+  # Защита от снятия прав с последнего админа
+  if user.role == "admin" and role_update.role != "admin":
+    admin_count = await db.scalar(
+      select(func.count()).select_from(User).where(User.role == "admin")
+    )
+    if admin_count <= 1:
+      raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="Нельзя снять роль с последнего администратора",
+      )
+
+  user.role = role_update.role
+  await db.commit()
+  return user
+
+# изменение своего профиля
+# защищенный эндпоинт
+@router.patch("/me")
+async def update_my_profile(
+  profile_update: UserProfileUpdate,  # name, surname — опциональные
+  current_user: CurrentUserDep,
+  db: AsyncSessionDep,
+) -> UserResponse:
+  """
+  Меняет имя и фамилию текущего пользователя. Email и роль менять нельзя.
+  """
+  for field, value in profile_update.model_dump(exclude_unset=True).items():
+    setattr(current_user, field, value)
+  await db.commit()
+  return current_user
+
+
+# смена пароля
+# защищенный эндпоинт
+@router.post("/me/password")
+async def change_password(
+  password_change: PasswordChange,  # old_password, new_password
+  current_user: CurrentUserDep,
+  db: AsyncSessionDep,
+) -> dict:
+  """
+  Меняет пароль после проверки старого. Все refresh-сессии аннулируются.
+  """
+  if not verify_password(password_change.old_password, current_user.hashed_password):
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный текущий пароль")
+
+  current_user.hashed_password = hash_password(password_change.new_password)
+  await db.execute(delete(RefreshSession).where(RefreshSession.user_id == current_user.id))
+  await db.commit()
+  return {"status": "success", "message": "Пароль изменен, войдите заново"}
+
+# список всех пользователей
+# защищенный эндпоинт (только админ)
+@router.get("")
+async def get_all_users(
+  db: AsyncSessionDep,
+  _: CurrentAdminDep,
+) -> list[UserResponse]:
+  """
+  Возвращает всех пользователей (для администрирования).
+  """
+  users = (await db.scalars(select(User).order_by(User.id))).all()
+  return list(users)
+
+
+# блокировка пользователя (мягкая деактивация)
+# защищенный эндпоинт (только админ)
+@router.delete("/{user_id}")
+async def deactivate_user(
+  user_id: int,
+  db: AsyncSessionDep,
+  _: CurrentAdminDep,
+) -> dict:
+  """
+  Деактивирует пользователя: вход запрещен, существующие refresh-сессии аннулируются.
+  """
+  user_db = await db.get(User, user_id)
+  if user_db is None:
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
+  if user_db.role == "admin":
+    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Администратора нельзя заблокировать этим эндпоинтом")
+
+  user_db.is_active = False
+  await db.execute(delete(RefreshSession).where(RefreshSession.user_id == user_db.id))
+  await db.commit()
+  return {"status": "success", "message": "Пользователь деактивирован"}

@@ -67,7 +67,7 @@ def create_refresh_token(data: dict) -> str:
 
 async def authenticate_user(email: str, password: str, db: AsyncSession) -> User | None:
   user = await db.scalar(
-    select(User).where(User.email == email, User.is_active == True)
+    select(User).where(User.email == email, User.is_active)
   )
 
   if user is None or not verify_password(password, user.hashed_password):

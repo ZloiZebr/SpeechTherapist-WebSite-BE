@@ -4,8 +4,13 @@ from sqlalchemy import DateTime, ForeignKey, Integer, String, cast, extract, fun
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.ext.hybrid import hybrid_property
 
+
 from app.core.db.base import int_pk
 from app.core.db.session import Base
+
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+  from apps.services.models import UserService
 
 class User(Base):
   __tablename__ = "users"
@@ -18,6 +23,7 @@ class User(Base):
   surname: Mapped[str]
   role: Mapped[str] = mapped_column(default="client") # "client" or "admin"
 
+  services: Mapped[list["UserService"]] = relationship(back_populates="user")
   children: Mapped[list["Child"]] = relationship(back_populates="parent")
 
 class Child(Base):

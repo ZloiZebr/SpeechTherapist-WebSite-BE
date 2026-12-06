@@ -1,0 +1,58 @@
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.apps.booking.models import Booking, BookingStatus
+from app.core.config import settings
+from .models import WorkingDay
+
+TZ = ZoneInfo(settings.PROJECT_TIMEZONE)
+
+
+def day_bounds(working_day: WorkingDay) -> tuple[datetime, datetime]:
+  """
+  Границы рабочего дня как aware-даты в зоне проекта.
+  """
+  start = datetime.combine(working_day.date, working_day.start_time, tzinfo=TZ)
+  end = datetime.combine(working_day.date, working_day.end_time, tzinfo=TZ)
+  return start, end
+
+
+async def get_busy_intervals(db: AsyncSession, working_day: WorkingDay) -> list[tuple[datetime, datetime]]:
+  """
+  Занятые интервалы дня — активные брони (ожидание и подтвержденные).
+  """
+  bookings = (await db.scalars(
+    select(Booking).where(
+      Booking.working_day_id == working_day.id,
+      Booking.status.in_([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
+    )
+  )).all()
+
+  return sorted(
+    [(b.scheduled_at, b.end_at) for b in bookings],
+    key=lambda interval: interval[0],
+  )
+
+
+def get_free_intervals(
+  working_day: WorkingDay,
+  busy: list[tuple[datetime, datetime]],
+) -> list[tuple[datetime, datetime]]:
+  """
+  Свободные интервалы = рабочее окно минус занятые интервалы.
+  """
+  day_start, day_end = day_bounds(working_day)
+
+  free = []
+  current = day_start
+  for busy_start, busy_end in busy:
+    if busy_start > current:
+      free.append((current, busy_start))
+    current = max(current, busy_end)
+  if current < day_end:
+    free.append((current, day_end))
+
+  return free

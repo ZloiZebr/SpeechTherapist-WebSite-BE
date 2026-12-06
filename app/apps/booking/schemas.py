@@ -1,103 +1,74 @@
 from datetime import datetime
 
-from fastapi import HTTPException, Query, status
-from pydantic import BaseModel, Field, ConfigDict, model_validator
-from decimal import Decimal
+from fastapi import Query
+from pydantic import BaseModel, Field, ConfigDict
 from typing import Annotated, Literal
 
-
-class ProductResponse(BaseModel):
-  """
-  Модель для ответа с данными товара.
-  Используется в GET-запросах.
-  """
-  id: Annotated[int, Field(description="Уникальный идентификатор товара")]
-  name: Annotated[str, Field(description="Название товара")]
-  description: Annotated[str | None, Field(description="Описание товара")] = None
-  price: Annotated[Decimal, Field(description="Цена товара в рублях", gt=0, decimal_places=2)]
-  image_url: Annotated[str | None, Field(description="URL изображения товара")] = None
-  stock: Annotated[int, Field(description="Количество товара на складе")]
-  category_id: Annotated[int, Field(description="ID категории")]
-  is_active: Annotated[bool, Field(description="Активность товара")]
-  created_at: Annotated[datetime, Field(description="Дата и время создания товара")]
-  updated_at: Annotated[datetime, Field(description="Дата и время последнего обновления товара")]
-
-  model_config = ConfigDict(from_attributes=True)
+from app.apps.booking.models import BookingStatus
 
 
-class ProductCreate(BaseModel):
-  """
-  Модель для создания и обновления товара.
-  Используется в POST и PUT запросах.
-  """
-  name: Annotated[str, Field(
-    min_length=3,
-    max_length=100,
-    description="Название товара (3-100 символов)"
-  )]
-  description: Annotated[str | None, Field(
-    max_length=500,
-    description="Описание товара (до 500 символов)"
-  )] = None
-  price: Annotated[Decimal, Field(gt=0, description="Цена товара (больше 0)", decimal_places=2)]
-  image_url: Annotated[str | None, Field(max_length=200, description="URL изображения товара")] = None
-  stock: Annotated[int, Field(ge=0, description="Количество товара на складе (0 или больше)")]
-  category_id: Annotated[int, Field(description="ID категории, к которой относится товар")]
+class BookingCreate(BaseModel):
+    """
+    Модель для записи клиента на занятие по имеющейся у него услуге.
+    """
+    service_id: Annotated[int, Field(description="ID базовой услуги")]
+    working_day_id: Annotated[int, Field(description="ID рабочего дня")]
+    scheduled_at: Annotated[datetime, Field(description="Начало занятия")]
+
+    model_config = ConfigDict(from_attributes=True)
 
 
-ProductFullUpdate = ProductCreate
+class BookingUpdate(BaseModel):
+    """
+    Модель для переноса занятия клиентом (доступна, пока статус pending).
+    """
+    scheduled_at: Annotated[datetime | None, Field(
+        default=None,
+        description="Новые дата и время занятия (только будущее время)"
+    )]
+    notes: Annotated[str | None, Field(
+        default=None,
+        max_length=500,
+        description="Обновлённый комментарий клиента (опционально)"
+    )]
+
+    model_config = ConfigDict(from_attributes=True)
 
 
-class ProductList(BaseModel):
-  """
-  Список пагинации для товаров.
-  Используется в GET-запросах.
-  """
-  items: Annotated[list[ProductResponse], Field(description="Товары для текущей страницы")]
-  total: Annotated[int, Field(ge=0, description="Общее количество товаров")]
-  page: Annotated[int, Field(ge=1, description="Номер текущей страницы")]
-  page_size: Annotated[int, Field(ge=1, le=50, description="Количество элементов на странице")]
+class BookingStatusUpdate(BaseModel):
+    """
+    Модель для смены статуса бронирования администратором.
+    """
+    status: Annotated[BookingStatus, Field(
+        description="Новый статус: pending, confirmed, completed или cancelled"
+    )]
 
-  # model_config = ConfigDict(from_attributes=True) # Необязательно
+    model_config = ConfigDict(from_attributes=True)
 
 
-class ProductFilterParams(BaseModel):
-  page: Annotated[int, Query(ge=1)] = 1
-  page_size: Annotated[int, Query(ge=1, le=50)] = 5
-  category_id: Annotated[
-    int | None,
-    Query(description="ID категории (для фильтрации)")
-  ] = None
-  search: Annotated[
-    str | None, Query(min_length=1, description="Поиск по полям name/description")
-  ] = None
-  min_price: Annotated[
-    Decimal | None,
-    Query(ge=0, max_digits=10, decimal_places=2, description="Минимальная цена товара (для фильтрации)")
-  ] = None
-  max_price: Annotated[
-    Decimal | None,
-    Query(ge=0, max_digits=10, decimal_places=2, description="Максимальная цена товара (для фильтрации)")
-  ] = None
-  in_stock: Annotated[
-    bool | None,
-    Query(description="true — только товары в наличии, false — только без остатка (для фильтрации)")
-  ] = None
-  seller_id: Annotated[
-    int | None,
-    Query(description="ID продавца (для фильтрации)")
-  ] = None
-  sort_by_date: Annotated[
-    Literal["newest", "oldest"] | None, # Можно так: str + pattern
-    Query(description="Сортировка по дате создания: newest (сначала новые) или oldest (сначала старые)")
-  ] = None
+class BookingResponse(BaseModel):
+    """
+    Модель для ответа с данными бронирования.
+    """
+    id: Annotated[int, Field(description="Уникальный идентификатор бронирования")]
+    user_service_id: Annotated[int, Field(description="Идентификатор услуги пользователя")]
+    scheduled_at: Annotated[datetime, Field(description="Дата и время занятия")]
+    status: Annotated[BookingStatus, Field(description="Статус бронирования")]
+    notes: Annotated[str | None, Field(description="Комментарий/заметка")]
 
-  # Проверка логики min_price <= max_price
-  @model_validator(mode="after")
-  def check_price_range(self) -> "ProductFilterParams":
-    if self.min_price is not None and self.max_price is not None and self.min_price > self.max_price:
-      raise HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail="min_price не может быть больше max_price",
-      )
-    return self
+    model_config = ConfigDict(from_attributes=True)
+
+
+class BookingsFilterParams(BaseModel):
+    status: Annotated[
+        BookingStatus | None,
+        Query(description="Фильтр по статусу: pending, confirmed, completed, cancelled")
+    ] = None
+    scheduled_after: Annotated[
+        datetime | None,
+        Query(description="Занятия начиная с этой даты и времени")
+    ] = None
+    scheduled_before: Annotated[
+        datetime | None,
+        Query(description="Занятия до этой даты и времени")
+    ] = None

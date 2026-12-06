@@ -35,5 +35,7 @@ class Booking(Base):
   
   # Опционально: комментарий клиента при записи или заметка админа при переносе
   notes: Mapped[str | None] = mapped_column(String(500), default=None)
+  working_day_id: Mapped[int] = mapped_column(ForeignKey("working_days.id"))
+  end_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
   user_service: Mapped["UserService"] = relationship(back_populates="bookings")

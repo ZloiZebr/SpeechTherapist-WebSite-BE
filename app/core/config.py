@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     DB_HOST: str
     DB_PORT: int
     DB_NAME: str
+    
 
     @property
     def DATABASE_URL(self) -> str:
@@ -21,5 +22,7 @@ class Settings(BaseSettings):
     ALGORITHM: str
     ACCESS_TOKEN_EXPIRE_MINUTES: int
     REFRESH_TOKEN_EXPIRE_DAYS: int
+
+    PROJECT_TIMEZONE: str
 
 settings = Settings()

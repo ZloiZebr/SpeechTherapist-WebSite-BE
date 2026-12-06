@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field, ConfigDict, EmailStr, SecretStr
-from typing import Annotated
+from typing import Annotated, Literal
 
 
 class UserCreate(BaseModel):
@@ -7,7 +7,7 @@ class UserCreate(BaseModel):
   name: Annotated[str, Field(description="Имя пользователя")]
   surname: Annotated[str, Field(description="Фамилия пользователя")]
   password: Annotated[SecretStr, Field(min_length=8, description="Пароль (минимум 8 символов)")] # SecretStr - для защиты пароля от случайного логирования
-  role: Annotated[str, Field(pattern="^(client|admin)$", description="Роль: 'client' или 'admin'")] = "client"
+  
 
 
 class UserResponse(BaseModel):
@@ -19,3 +19,20 @@ class UserResponse(BaseModel):
   role: str
 
   model_config = ConfigDict(from_attributes=True)
+
+class AdminRoleUpdate(BaseModel):
+  """Модель для назначения роли пользователю администратором."""
+  role: Annotated[Literal["client", "admin"], Field(description="Новая роль пользователя")]
+
+class UserProfileUpdate(BaseModel):
+  """
+  Доступные для самостоятельного изменения поля профиля.
+  Email и роль менять нельзя — их нет в схеме.
+  """
+  name: Annotated[str, Field(min_length=1, max_length=100)] | None = None
+  surname: Annotated[str, Field(min_length=1, max_length=100)] | None = None
+
+
+class PasswordChange(BaseModel):
+  old_password: SecretStr
+  new_password: Annotated[SecretStr, Field(min_length=8)]

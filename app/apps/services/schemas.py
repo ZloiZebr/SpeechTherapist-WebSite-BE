@@ -18,7 +18,7 @@ class BaseServiceCreate(BaseModel):
   description: Annotated[str, Field(description="Описание услуги")]
   price: Annotated[Decimal, Field(description="Цена услуги в рублях", gt=0, decimal_places=2)]
   time: Annotated[int, Field(description="Продолжительность оказания услуги в минутах")]
-  quantity: Annotated[int, Field(ge=0,description="По умолчанию = 1, для абонементов указать количество услуг в абонементе")]
+  quantity: Annotated[int, Field(gt=0,description="По умолчанию = 1, для абонементов указать количество услуг в абонементе")]
   is_active: Annotated[bool, Field(description="Доступность услуги")]
 
   model_config = ConfigDict(from_attributes=True)
@@ -31,7 +31,7 @@ class BaseServiceResponse(BaseModel):
   name: Annotated[str, Field(description="Наименование услуги")]
   description: Annotated[str, Field(description="Описание услуги")]
   price: Annotated[Decimal, Field(description="Цена услуги в рублях", gt=0, decimal_places=2)]
-  time: Annotated[int, Field(description="Продолжительность оказания услуги в часах")]
+  time: Annotated[int, Field(description="Продолжительность оказания услуги в минутах")]
   quantity: Annotated[int, Field(gt=0,description="По умолчанию = 1, для абонементов указать количество услуг в абонементе")]
   is_active: Annotated[bool, Field(description="Доступность услуги")]
 

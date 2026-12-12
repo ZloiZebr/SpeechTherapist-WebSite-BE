@@ -25,4 +25,11 @@ class Settings(BaseSettings):
 
     PROJECT_TIMEZONE: str
     SLOT_STEP_MINUTES: int 
+
+    SMTP_HOST: str
+    SMTP_PORT: int
+    SMTP_USER: str      
+    SMTP_PASSWORD: str
+    EMAIL_FROM: str
+    
 settings = Settings()

@@ -1,5 +1,5 @@
 from fastapi import FastAPI
-
+from app.apps.feedback.router import router as feedback_router
 from app.apps.reviews.router import router as reviews_router
 from app.apps.comments.router import router as comments_router
 from app.apps.articles.router import router as articles_router
@@ -16,6 +16,7 @@ app = FastAPI(
 )
 
 # Подключаем маршруты категорий и товаров
+app.include_router(feedback_router)
 app.include_router(reviews_router)
 app.include_router(comments_router)
 app.include_router(articles_router)

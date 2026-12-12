@@ -7,8 +7,9 @@ from sqlalchemy.orm import selectinload
 from app.apps.users.dependencies import CurrentAdminDep, CurrentUserDep
 from app.core.db.dependencies import AsyncSessionDep
 from app.apps.users.models import User
-from .models import BaseService, UserService
-from .schemas import (
+from app.apps.services.utils import create_user_service
+from app.apps.services.models import BaseService, UserService
+from app.apps.services.schemas import (
   AddUserService,
   BaseServiceCreate,
   BaseServiceResponse,
@@ -16,6 +17,7 @@ from .schemas import (
   BaseServiceFullUpdate,
   UserServiceResponse,
   BaseServicesFilterParams,
+  UserServiceFilterParams,
 )
 
 router = APIRouter(prefix="/services", tags=["services"])
@@ -184,19 +186,8 @@ async def add_service_to_self(
     )
   )
   if base_service_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Base service is not found or inactive")
-
-  new_user_service = UserService(
-    service_id=base_service_db.id,
-    user_id=current_user.id,
-    fixed_price=base_service_db.price,
-    total_quantity=base_service_db.quantity,
-    remaining_quantity=base_service_db.quantity,
-  )
-  db.add(new_user_service)
-  await db.commit()
-  await db.refresh(new_user_service)
-  return new_user_service
+    raise HTTPException(status.HTTP_400_BAD_REQUEST, "Base service is not found or inactive")
+  return await create_user_service(db, base_service_db, current_user.id)
 
 
 # добавление услуги конкретному пользователю (оформление договора/абонемента)
@@ -217,34 +208,23 @@ async def add_service_to_user(
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
 
   base_service_db = await db.scalar(
-    select(BaseService).where(
-      BaseService.id == add_service_to_user.service_id,
-      BaseService.is_active,
+      select(BaseService).where(
+        BaseService.id == add_service_to_user.service_id,
+        BaseService.is_active,
+      )
     )
-  )
   if base_service_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Base service is not found or inactive")
-
-  new_user_service = UserService(
-    service_id=base_service_db.id,
-    user_id=user_id,
-    fixed_price=base_service_db.price,
-    total_quantity=base_service_db.quantity,
-    remaining_quantity=base_service_db.quantity,
-  )
-  db.add(new_user_service)
-  await db.commit()
-  await db.refresh(new_user_service)
-  return new_user_service
+    raise HTTPException(status.HTTP_400_BAD_REQUEST, "Base service is not found or inactive")
+  return await create_user_service(db, base_service_db, user_id)
 
 
 # услуги текущего пользователя
 # защищенный эндпоинт
-@router.get("/user/me")
+@router.get("/user/me", response_model=list[UserServiceResponse])
 async def get_my_services(
-  filters: Annotated[BaseServicesFilterParams, Depends()],
-  db: AsyncSessionDep,
-  current_user: CurrentUserDep,
+    filters: Annotated[UserServiceFilterParams, Depends()],
+    db: AsyncSessionDep,
+    current_user: CurrentUserDep,
 ) -> list[UserServiceResponse]:
   """
   Возвращает услуги текущего пользователя.
@@ -252,7 +232,6 @@ async def get_my_services(
   """
   stmt = (
     select(UserService)
-    .options(selectinload(UserService.service))
     .where(UserService.user_id == current_user.id)
     .order_by(UserService.purchased_at.desc())
   )
@@ -265,10 +244,10 @@ async def get_my_services(
 
 # все услуги конкретного пользователя
 # защищенный эндпоинт (только админ)
-@router.get("/user/{user_id}")
+@router.get("/user/{user_id}", response_model=list[UserServiceResponse])
 async def get_user_services(
   user_id: int,
-  filters: Annotated[BaseServicesFilterParams, Depends()],
+  filters: Annotated[UserServiceFilterParams, Depends()],
   db: AsyncSessionDep,
   _: CurrentAdminDep,
 ) -> list[UserServiceResponse]:
@@ -278,7 +257,6 @@ async def get_user_services(
   """
   stmt = (
     select(UserService)
-    .options(selectinload(UserService.service))
     .where(UserService.user_id == user_id)
     .order_by(UserService.purchased_at.desc())
   )

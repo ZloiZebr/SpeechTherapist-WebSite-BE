@@ -38,7 +38,7 @@ async def get_own_user_service(
     )
   return user_service
 
-GetOwnUserServiceDep = Annotated[Booking, Depends(get_own_user_service)]
+GetOwnUserServiceDep = Annotated[UserService, Depends(get_own_user_service)]
 
 async def get_own_booking(
   booking_id: int,
@@ -48,6 +48,10 @@ async def get_own_booking(
   # Бронь пользователя: ищем через join, чтобы нельзя было подставить чужой user_service_id
   stmt = (
     select(Booking)
+    .options(
+      selectinload(Booking.user_service)
+      .selectinload(UserService.service)
+    )
     .join(UserService, Booking.user_service_id == UserService.id)
     .where(Booking.id == booking_id, UserService.user_id == user.id)
   )
@@ -59,4 +63,4 @@ async def get_own_booking(
     )
   return booking
 
-GetOwnBookingDep = Annotated[Booking, Depends(get_own_user_service)]
+GetOwnBookingDep = Annotated[Booking, Depends(get_own_booking)]

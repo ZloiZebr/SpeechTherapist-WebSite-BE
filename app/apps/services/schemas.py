@@ -17,7 +17,7 @@ class BaseServiceCreate(BaseModel):
   )]
   description: Annotated[str, Field(description="Описание услуги")]
   price: Annotated[Decimal, Field(description="Цена услуги в рублях", gt=0, decimal_places=2)]
-  time: Annotated[int, Field(description="Продолжительность оказания услуги в минутах")]
+  duration_minutes: Annotated[int, Field(description="Продолжительность оказания услуги в минутах")]
   quantity: Annotated[int, Field(gt=0,description="По умолчанию = 1, для абонементов указать количество услуг в абонементе")]
   is_active: Annotated[bool, Field(description="Доступность услуги")]
 
@@ -31,7 +31,7 @@ class BaseServiceResponse(BaseModel):
   name: Annotated[str, Field(description="Наименование услуги")]
   description: Annotated[str, Field(description="Описание услуги")]
   price: Annotated[Decimal, Field(description="Цена услуги в рублях", gt=0, decimal_places=2)]
-  time: Annotated[int, Field(description="Продолжительность оказания услуги в минутах")]
+  duration_minutes: Annotated[int, Field(description="Продолжительность оказания услуги в минутах")]
   quantity: Annotated[int, Field(gt=0,description="По умолчанию = 1, для абонементов указать количество услуг в абонементе")]
   is_active: Annotated[bool, Field(description="Доступность услуги")]
 
@@ -60,7 +60,7 @@ class UserServiceResponse(BaseModel):
     id: Annotated[int, Field(description="Идентификатор записи об услуге пользователя")]
     user_id: Annotated[int, Field(description="Уникальный идентификатор пользователя")]
     service_id: Annotated[int, Field(description="Уникальный идентификатор базовой услуги")]
-    purchased_at: Annotated[date, Field(description="Дата заключения договора")]
+    purchased_at: Annotated[datetime, Field(description="Дата заключения договора")]
     fixed_price: Annotated[Decimal, Field(description="Зафиксированная стоимость услуги")]
     total_quantity: Annotated[int, Field(gt=0,description="Общее количество занятий по услуге")]
     remaining_quantity: Annotated[int, Field(description="Доступный остаток занятий")]
@@ -72,3 +72,6 @@ class BaseServicesFilterParams(BaseModel):
     bool | None,
     Query(description="true — только активные услуги, false — недоступные услуги")
   ] = None
+
+class UserServiceFilterParams(BaseModel):
+  only_available: bool = False  # True — только абонементы с остатком занятий

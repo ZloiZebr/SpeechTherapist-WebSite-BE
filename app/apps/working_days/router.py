@@ -6,14 +6,14 @@ from sqlalchemy import select
 
 from datetime import date, datetime, timedelta, timezone
 from fastapi import Query
-from app.apps.working_days.schemas import WorkingDaysBatchCreate, WorkingDayResponse, AvailabilityResponse, WorkingDayUpdate
+from app.apps.working_days.schemas import AvailableDayResponse, WorkingDaysBatchCreate, WorkingDayResponse, AvailabilityResponse, WorkingDayUpdate
 from app.apps.booking.models import Booking, BookingStatus
 from app.apps.services.models import BaseService
 from .models import WorkingDay
-from .utils import TZ, get_busy_intervals, get_free_intervals
+from .utils import TZ, day_has_active_bookings, day_has_bookings, day_is_future, get_busy_intervals, get_free_intervals,day_bounds
 from app.apps.users.dependencies import CurrentUserDep, CurrentAdminDep
 from app.core.db.dependencies import AsyncSessionDep
-
+from app.core.config import settings
 
 router = APIRouter(
   prefix="/workingdays",
@@ -23,6 +23,25 @@ router = APIRouter(
 # ЭНДПОИНТЫ ДЛЯ РАБОЧИХ ДНЕЙ
 # ==========================================
 
+@router.get("/available", response_model=list[AvailableDayResponse])
+async def get_available_days(
+  _: CurrentUserDep,
+  db: AsyncSessionDep,
+) -> list[AvailableDayResponse]:
+  """
+  Дни, доступные для записи: активные, не прошедшие.
+  Без слотов — слоты клиент запрашивает отдельно по availability.
+  """
+  now = datetime.now(TZ)
+  result = await db.scalars(
+    select(WorkingDay)
+    .where(
+      WorkingDay.is_active == True,
+      WorkingDay.date >= now.date(),
+    )
+    .order_by(WorkingDay.date)
+  )
+  return [AvailableDayResponse.model_validate(day, from_attributes=True) for day in result]
 
 # назначение нескольких рабочих дней с одинаковым расписанием
 # защищенный эндпоинт (только админ)
@@ -59,25 +78,24 @@ async def create_working_days(
   return created
 
 
-# список рабочих дней
-# публичный эндпоинт
-@router.get("")
+# список рабочих дней с фильтром
+@router.get("/", response_model=list[WorkingDayResponse])
 async def get_working_days(
+  _: CurrentAdminDep,
   db: AsyncSessionDep,
+  is_active: bool | None = None
 ) -> list[WorkingDayResponse]:
   """
-  Возвращает активные рабочие дни с датой не раньше сегодняшней.
+  Список рабочих дней. По умолчанию — все, включая неактивные.
+  Фильтр is_active=true — только активные, is_active=false — только неактивные.
   """
-  stmt = (
-    select(WorkingDay)
-    .where(
-      WorkingDay.is_active,
-      WorkingDay.date >= date.today(),
-    )
-    .order_by(WorkingDay.date)
-  )
-  working_days = (await db.scalars(stmt)).all()
-  return list(working_days)
+  query = select(WorkingDay).order_by(WorkingDay.date)
+
+  if is_active is not None:
+    query = query.where(WorkingDay.is_active == is_active)
+
+  result = await db.scalars(query)
+  return [WorkingDayResponse.model_validate(day, from_attributes=True) for day in result]
 
 
 # правка конкретного рабочего дня
@@ -107,35 +125,6 @@ async def update_working_day(
   await db.refresh(working_day_db)
   return working_day_db
 
-
-# снятие рабочего дня
-# защищенный эндпоинт (только админ)
-@router.delete("/{working_day_id}")
-async def delete_working_day(
-  working_day_id: int,
-  db: AsyncSessionDep,
-  _: CurrentAdminDep,
-) -> dict:
-  """
-  Деактивирует рабочий день. Если по дню есть активные брони — сначала их отменить.
-  """
-  active_booking = await db.scalar(
-    select(Booking.id).where(
-      Booking.working_day_id == working_day_id,
-      Booking.status.in_([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
-    )
-  )
-  if active_booking is not None:
-    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="В этот день есть бронирования — сначала отмените их")
-
-  working_day_db = await db.get(WorkingDay, working_day_id)
-  if working_day_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Рабочий день не найден")
-
-  working_day_db.is_active = False
-  await db.commit()
-  return {"status": "success", "message": "Рабочий день снят"}
-
 # доступное время для записи на услугу в конкретный день
 # защищенный эндпоинт
 @router.get("/{working_day_id}/availability")
@@ -157,19 +146,24 @@ async def get_availability(
   if base_service_db is None or not base_service_db.is_active:
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Услуга не найдена или неактивна")
 
-  duration = timedelta(minutes=base_service_db.quantity_minutes)
+  duration = timedelta(minutes=base_service_db.duration_minutes)
   occupied = duration + timedelta(minutes=working_day_db.break_minutes)
 
   busy = await get_busy_intervals(db, working_day_db)
   free = get_free_intervals(working_day_db, busy)
 
-  step = timedelta(minutes=15)
-  now = datetime.now(TZ)  # aware в зоне проекта — сравнение корректно
+  step = timedelta(minutes=settings.SLOT_STEP_MINUTES)
+  now = datetime.now(TZ)
+
+  # перерыв обязан влезать до начала следующего занятия,
+  # но после последнего занятия дня может выходить за конец рабочего дня
+  _, day_end = day_bounds(working_day_db)
 
   available_starts = []
   for free_start, free_end in free:
+    required = duration if free_end == day_end else occupied
     start = free_start
-    while start + occupied <= free_end:
+    while start + required <= free_end:
       if start >= now:
         available_starts.append(start.time())
       start += step
@@ -180,3 +174,104 @@ async def get_availability(
     service_id=service_id,
     available_starts=available_starts,
   )
+
+@router.delete("/{day_id}", status_code=status.HTTP_200_OK)
+async def delete_working_day(
+  day_id: int,
+  _: CurrentAdminDep,
+  db: AsyncSessionDep,
+) -> dict:
+  """
+Удаляет рабочий день, созданный по ошибке.
+
+Удалить можно только будущий день без единой брони за всю историю.
+Дни с любыми бронями (включая отменённые) не удаляются — для них
+используется деактивация: PATCH /{day_id}/deactivate.
+Прошедшие и текущие дни не удаляются — они остаются в истории.
+"""
+  working_day_db = await db.scalar(
+    select(WorkingDay).where(WorkingDay.id == day_id)
+  )
+  if working_day_db is None:
+    raise HTTPException(
+      status_code=status.HTTP_404_NOT_FOUND,
+      detail="Рабочий день не найден",
+    )
+
+  if not day_is_future(working_day_db):
+    raise HTTPException(
+      status_code=status.HTTP_409_CONFLICT,
+      detail="Прошедшие и текущие дни удалять нельзя — они остаются в истории",
+    )
+
+  if await day_has_bookings(db, working_day_db):
+    raise HTTPException(
+      status_code=status.HTTP_409_CONFLICT,
+      detail="На этот день есть бронирования. Сначала перенесите или отмените брони, затем удалите день",
+    )
+
+  await db.delete(working_day_db)
+  await db.commit()
+  return {"detail": "Рабочий день удалён"}
+
+@router.patch("/{day_id}/deactivate", status_code=status.HTTP_200_OK)
+async def deactivate_working_day(
+  day_id: int,
+  _: CurrentAdminDep,
+  db: AsyncSessionDep,
+) -> dict:
+  """
+  Деактивирует рабочий день: он перестаёт показываться в availability
+  и в списках для клиентов, но остаётся в базе вместе с историей броней.
+  Перед деактивацией активные брони дня нужно отменить.
+  """
+  working_day_db = await db.scalar(
+    select(WorkingDay).where(WorkingDay.id == day_id)
+  )
+  if working_day_db is None:
+    raise HTTPException(
+      status_code=status.HTTP_404_NOT_FOUND,
+      detail="Рабочий день не найден",
+    )
+
+  if not working_day_db.is_active:
+    raise HTTPException(
+      status_code=status.HTTP_409_CONFLICT,
+      detail="День уже неактивен",
+    )
+
+  if await day_has_active_bookings(db, working_day_db):
+    raise HTTPException(
+      status_code=status.HTTP_409_CONFLICT,
+      detail="На этот день есть активные бронирования. Сначала отмените их, затем деактивируйте день",
+    )
+
+  working_day_db.is_active = False
+  await db.commit()
+  return {"detail": "Рабочий день деактивирован"}
+
+@router.patch("/{day_id}/activate", status_code=status.HTTP_200_OK)
+async def activate_working_day(
+  day_id: int,
+  _: CurrentAdminDep,
+  db: AsyncSessionDep,
+) -> dict:
+  working_day_db = await db.scalar(
+    select(WorkingDay).where(WorkingDay.id == day_id)
+  )
+  if working_day_db is None:
+    raise HTTPException(
+      status_code=status.HTTP_404_NOT_FOUND,
+      detail="Рабочий день не найден",
+    )
+
+  if working_day_db.is_active:
+    raise HTTPException(
+      status_code=status.HTTP_409_CONFLICT,
+      detail="День уже активен",
+    )
+
+  working_day_db.is_active = True
+  await db.commit()
+  return {"detail": "Рабочий день активирован"}
+

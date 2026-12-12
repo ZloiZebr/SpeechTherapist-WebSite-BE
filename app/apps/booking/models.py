@@ -23,7 +23,7 @@ class Booking(Base):
   __tablename__ = "bookings"
 
   id: Mapped[int_pk]
-  user_service_id: Mapped[int] = mapped_column(ForeignKey("user_services.id"))
+  user_service_id: Mapped[int] = mapped_column(ForeignKey("user_services.id",ondelete="CASCADE"))
   
   # Дата и время, на которое клиент записался (админ может её поменять)
   scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -38,4 +38,4 @@ class Booking(Base):
   working_day_id: Mapped[int] = mapped_column(ForeignKey("working_days.id"))
   end_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
-  user_service: Mapped["UserService"] = relationship(back_populates="bookings")
+  user_service: Mapped["UserService"] = relationship(back_populates="bookings", lazy="selectin")

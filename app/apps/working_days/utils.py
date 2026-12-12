@@ -1,7 +1,7 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.apps.booking.models import Booking, BookingStatus
@@ -32,7 +32,10 @@ async def get_busy_intervals(db: AsyncSession, working_day: WorkingDay) -> list[
   )).all()
 
   return sorted(
-    [(b.scheduled_at, b.end_at) for b in bookings],
+    [
+      (b.scheduled_at.astimezone(TZ), b.end_at.astimezone(TZ))
+      for b in bookings
+    ],
     key=lambda interval: interval[0],
   )
 
@@ -56,3 +59,32 @@ def get_free_intervals(
     free.append((current, day_end))
 
   return free
+
+async def day_has_bookings(db: AsyncSession, working_day: WorkingDay) -> bool:
+  """
+  Есть ли на дне любые брони (включая отменённые и проведённые).
+  История броней привязана к дню — дни с записями не удаляются.
+  """
+  result = await db.scalar(
+    select(exists().where(Booking.working_day_id == working_day.id))
+  )
+  return bool(result)
+
+def day_is_future(working_day: WorkingDay) -> bool:
+  """
+  День строго в будущем относительно сейчас (сегодня и прошедшее — нет).
+  """
+  return working_day.date > datetime.now(TZ).date()
+
+async def day_has_active_bookings(db: AsyncSession, working_day: WorkingDay) -> bool:
+  """
+  Есть ли на дне активные брони (ожидание и подтвержденные).
+  Активные брони мешают деактивации дня — их нужно сначала отменить или перенести.
+  """
+  result = await db.scalar(
+    select(exists().where(
+      Booking.working_day_id == working_day.id,
+      Booking.status.in_([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
+    ))
+  )
+  return bool(result)

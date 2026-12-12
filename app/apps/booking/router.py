@@ -61,13 +61,16 @@ async def create_booking(
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Рабочий день не найден")
 
   day_start, day_end = day_bounds(working_day_db)
+  break_duration = timedelta(minutes=working_day_db.break_minutes)
 
-  occupied = timedelta(minutes=user_service_db.service.quantity_minutes) + timedelta(minutes=working_day_db.break_minutes)
-  
   # клиент прислал наивное локальное время — помечаем зоной проекта
-  scheduled_at = booking_create.scheduled_at.replace(tzinfo=TZ) if booking_create.scheduled_at.tzinfo is None else booking_create.scheduled_at.astimezone(TZ)
+  scheduled_at = (
+    booking_create.scheduled_at.replace(tzinfo=TZ)
+    if booking_create.scheduled_at.tzinfo is None
+    else booking_create.scheduled_at.astimezone(TZ)
+  )
 
-  end_at = scheduled_at + occupied
+  end_at = scheduled_at + timedelta(minutes=user_service_db.service.duration_minutes)
 
   if scheduled_at < day_start or end_at > day_end:
     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Время вне рабочего дня или занятие не помещается")
@@ -78,8 +81,8 @@ async def create_booking(
     select(Booking).where(
       Booking.working_day_id == working_day_db.id,
       Booking.status.in_([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
-      Booking.scheduled_at < end_at,
-      Booking.end_at > scheduled_at,
+      Booking.scheduled_at < end_at + break_duration,
+      Booking.end_at + break_duration > scheduled_at,
     )
   )
   if overlap is not None:
@@ -148,7 +151,44 @@ async def update_booking(
     )
 
   if booking_update.scheduled_at is not None:
-    booking.scheduled_at = booking_update.scheduled_at
+    working_day_db = await db.scalar(
+      select(WorkingDay).where(
+        WorkingDay.id == booking.working_day_id,
+        WorkingDay.is_active,
+      )
+    )
+    if working_day_db is None:
+      raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Рабочий день не найден")
+
+    day_start, day_end = day_bounds(working_day_db)
+    break_duration = timedelta(minutes=working_day_db.break_minutes)
+
+    new_scheduled_at = (
+      booking_update.scheduled_at.replace(tzinfo=TZ)
+      if booking_update.scheduled_at.tzinfo is None
+      else booking_update.scheduled_at.astimezone(TZ)
+    )
+    new_end_at = new_scheduled_at + timedelta(minutes=booking.user_service.service.duration_minutes)
+
+    if new_scheduled_at < day_start or new_end_at > day_end:
+      raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Время вне рабочего дня или занятие не помещается")
+    if new_scheduled_at < datetime.now(TZ):
+      raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нельзя переносить занятие в прошедшее время")
+
+    overlap = await db.scalar(
+      select(Booking).where(
+        Booking.id != booking.id,
+        Booking.working_day_id == working_day_db.id,
+        Booking.status.in_([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
+        Booking.scheduled_at < new_end_at + break_duration,
+        Booking.end_at + break_duration > new_scheduled_at,
+      )
+    )
+    if overlap is not None:
+      raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Это время уже занято")
+
+    booking.scheduled_at = new_scheduled_at
+    booking.end_at = new_end_at
   if booking_update.notes is not None:
     booking.notes = booking_update.notes
 
@@ -213,7 +253,7 @@ async def get_all_bookings(
 async def change_booking_status(
   booking_id: int,
   status_update: BookingStatusUpdate,
-  admin: CurrentAdminDep,
+  _: CurrentAdminDep,
   db: AsyncSessionDep,
 ) -> BookingResponse:
   """

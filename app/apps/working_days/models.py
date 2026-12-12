@@ -15,3 +15,5 @@ class WorkingDay(Base):
   end_time: Mapped[time] = mapped_column(Time)
   break_minutes: Mapped[int] = mapped_column(default=15)
   is_active: Mapped[bool] = mapped_column(default=True)
+
+  

@@ -6,6 +6,11 @@ from app.apps.users.auth import hash_password
 from app.apps.users.models import User
 from app.core.db.session import AsyncSessionLocal
 import getpass
+from app.apps.users.models import User, RefreshSession
+from app.apps.services.models import BaseService, UserService
+from app.apps.booking.models import Booking
+from app.apps.working_days.models import WorkingDay
+
 
 async def create_admin() -> None:
     email = input("Email: ")

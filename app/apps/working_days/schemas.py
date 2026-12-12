@@ -42,3 +42,7 @@ class WorkingDayUpdate(BaseModel):
   start_time: time | None = None
   end_time: time | None = None
   break_minutes: Annotated[int | None, Field(ge=0, le=120)] = None
+
+class AvailableDayResponse(BaseModel):
+  id: int
+  date: date

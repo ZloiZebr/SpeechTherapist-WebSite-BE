@@ -24,5 +24,5 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int
 
     PROJECT_TIMEZONE: str
-
+    SLOT_STEP_MINUTES: int 
 settings = Settings()

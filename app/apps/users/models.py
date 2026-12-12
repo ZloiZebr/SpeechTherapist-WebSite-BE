@@ -23,7 +23,7 @@ class User(Base):
   surname: Mapped[str]
   role: Mapped[str] = mapped_column(default="client") # "client" or "admin"
 
-  services: Mapped[list["UserService"]] = relationship(back_populates="user")
+  services: Mapped[list["UserService"]] = relationship(back_populates="user",cascade="all, delete-orphan")
   children: Mapped[list["Child"]] = relationship(back_populates="parent")
 
 class Child(Base):

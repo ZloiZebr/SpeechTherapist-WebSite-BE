@@ -1,254 +1,328 @@
-from decimal import Decimal
-from typing import Annotated
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, select, update
+from fastapi import APIRouter, HTTPException, status
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
-from app.apps.users.dependencies import CurrentSellerDep
+from app.apps.articles.utils import get_article_or_404
+from app.apps.comments.models import Comment, CommentVote
+from app.apps.comments.schemas import CommentCreate, CommentResponse, CommentUpdate
+from app.apps.comments.utils import (
+  author_name_expr,
+  build_author_name,
+  ensure_can_edit,
+  get_comment_or_404,
+  get_user_vote,
+  get_votes_count,
+  votes_count_subqueries,
+)
+from app.apps.users.dependencies import CurrentAdminDep, CurrentUserDep, CurrentUserOptionalDep
+from app.apps.users.models import User
 from app.core.db.dependencies import AsyncSessionDep
-from app.apps.categories.models import Category
-from app.apps.products.models import Product
-from app.apps.products.schemas import (
-  ProductCreate,
-  ProductFilterParams,
-  ProductFullUpdate,
-  ProductList,
-  ProductResponse,
-)
 
-# Создаём маршрутизатор для товаров
-router = APIRouter(
-  prefix="/products",
-  tags=["products"],
-)
+router = APIRouter(tags=["comments"])
 
 
-@router.get("")
-async def get_products(
-  db: AsyncSessionDep,
-  params: Annotated[ProductFilterParams, Depends()], # FastAPI видит Depends(), заходит в нашу Pydantic-схему и смотрит на её поля, видит там Query, и берет их из URL.
-) -> ProductList:
-  """
-  Возвращает список всех товаров с поддержкой фильтров, пагинации и поиска.
-  """
-  # Формируем список фильтров
-  filters = [Product.is_active == True, Category.is_active == True]
-
-  if params.category_id is not None:
-    filters.append(Product.category_id == params.category_id)
-  if params.search is not None:
-    search_value = params.search.strip()
-    if search_value:
-      filters.append(Product.name.icontains(search_value) | Product.description.icontains(search_value)) # Можно так: filters.append(ProductModel.name.ilike(f"%{search_value}%"))
-  # Не все СУБД поддерживают ILIKE, более универсальный подход:
-  # if params.search is not None:
-  #   search_value = params.search.strip().lower()
-  #   if search_value:
-  #     filters.append(func.lower(ProductModel.name).contains(search_value)) # Можно так: filters.append(func.lower(ProductModel.name).like(f"%{search_value}%"))
-  if params.min_price is not None:
-    filters.append(Product.price >= params.min_price)
-  if params.max_price is not None:
-    filters.append(Product.price <= params.max_price)
-  if params.in_stock is not None:
-    filters.append(Product.stock > 0 if params.in_stock else Product.stock == 0)
-  if params.seller_id is not None:
-    filters.append(Product.seller_id == params.seller_id)
-
-  # Подсчёт общего количества с учётом фильтров
-  total_stmt = (
-    select(func.count())
-    .select_from(Product)
-    .join(Category)
-    .where(*filters)
-  )
-  total = await db.scalar(total_stmt)
-
-  # Формируем логику сортировки
-  if params.sort_by_date == "oldest":
-    sort_order = Product.created_at.asc() # Можно без .asc()
-  elif params.sort_by_date == "newest":
-    sort_order = Product.created_at.desc()
-  else:
-    # Если в URL ничего не передали (None)
-    sort_order = Product.id.asc() # Можно без .asc() # Можно указать .desc() - обычно в магазинах ID тоже по убыванию (новое сверху)
-
-  # Выборка товаров с фильтрами и пагинацией
-  products_stmt = (
-    select(Product)
-    .join(Category)
-    .where(*filters)
-    .order_by(sort_order)
-    .offset((params.page - 1) * params.page_size)
-    .limit(params.page_size)
-  )
-  items = (await db.scalars(products_stmt)).all()
+def build_comment_response(
+  comment: Comment,
+  author_name: str,
+  likes: int,
+  dislikes: int,
+  user_vote: bool | None,
+) -> dict:
+  """Собирает payload ответа — и для ORM-объекта, и для строки из select."""
   return {
-    "items": items,
-    "total": total,
-    "page": params.page,
-    "page_size": params.page_size,
+    "id": comment.id,
+    "article_id": comment.article_id,
+    "user_id": comment.user_id,
+    "author_name": author_name,
+    "content": comment.content,
+    "created_at": comment.created_at,
+    "updated_at": comment.updated_at,
+    "is_approved": comment.is_approved,
+    "likes_count": likes,
+    "dislikes_count": dislikes,
+    "is_liked_by_me": user_vote is True,
+    "is_disliked_by_me": user_vote is False,
   }
 
 
-@router.get("/my")
-async def get_my_products(
-  current_seller: CurrentSellerDep,
-  db: AsyncSessionDep
-) -> list[ProductResponse]:
-  """
-  Возвращает список всех товаров текущего пользователя (включая неактивные).
-  """
-  return (
-    await db.scalars(
-      select(Product)
-      .where(Product.seller_id == current_seller.id)
-    )
-  ).all()
-
-
-@router.post("", status_code=status.HTTP_201_CREATED)
-async def create_product(
-  product_create: ProductCreate,
+async def fetch_comments_with_counts(
   db: AsyncSessionDep,
-  current_seller: CurrentSellerDep
-) -> ProductResponse:
-  """
-  Создаёт новый товар, привязанный к текущему пользователю.
-  """
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == product_create.category_id,
-      Category.is_active == True
+  condition,
+) -> list[dict]:
+  """Общий запрос списка комментариев с именем автора и счётчиками голосов."""
+  likes_sq, dislikes_sq = votes_count_subqueries()
+  rows = await db.execute(
+    select(
+      Comment,
+      author_name_expr(),
+      func.coalesce(likes_sq.c.n, 0),
+      func.coalesce(dislikes_sq.c.n, 0),
     )
+    .join(User, Comment.user_id == User.id)
+    .outerjoin(likes_sq, likes_sq.c.comment_id == Comment.id)
+    .outerjoin(dislikes_sq, dislikes_sq.c.comment_id == Comment.id)
+    .where(condition)
+    .order_by(Comment.created_at.asc())
   )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
-
-  new_product_db = Product(**product_create.model_dump(), seller_id=current_seller.id)
-  db.add(new_product_db)
-  await db.commit()
-  return new_product_db
-# Для 37-38 стр. кода:
-# Механизм кэширования (use_cache=True)
-# Когда FastAPI видит, что несколько зависимостей в одном запросе ссылаются на один и тот же get_async_db, он делает следующее:
-# Вызывает get_async_db в первый раз, получает сессию и сохраняет её в «словарь-кэш» текущего запроса.
-# Когда следующая функция (например, наш эндпоинт) просит ту же зависимость, FastAPI просто берет её из этого кэша и отдает ту же самую сессию.
-# По умолчанию параметр use_cache в Depends всегда равен True
+  return [
+    {"comment": comment, "author_name": author_name, "likes": likes, "dislikes": dislikes}
+    for comment, author_name, likes, dislikes in rows
+  ]
 
 
-@router.get("/category/{category_id}")
-async def get_products_by_category(
-  category_id: int,
-  db: AsyncSessionDep
-) -> list[ProductResponse]:
-  """
-  Возвращает список товаров в указанной категории по её ID.
-  """
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == category_id,
-      Category.is_active == True
+# Очередь на модерацию (только админ) — объявлено РАНЬШЕ /comments/{comment_id}!
+@router.get("/comments/pending")
+async def get_pending_comments(
+  db: AsyncSessionDep,
+  _: CurrentAdminDep,
+) -> list[CommentResponse]:
+  raw = await fetch_comments_with_counts(db, Comment.is_approved.is_(False))
+  return [
+    build_comment_response(item["comment"], item["author_name"], item["likes"], item["dislikes"], None)
+    for item in raw
+  ]
+
+
+# Список комментариев к статье (публичный, черновик — только админ)
+@router.get("/articles/{slug}/comments")
+async def get_comments(
+  slug: str,
+  db: AsyncSessionDep,
+  current_user: CurrentUserOptionalDep,
+) -> list[CommentResponse]:
+  article = await get_article_or_404(slug, db)
+  if not article.is_published and (current_user is None or current_user.role != "admin"):
+    raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Статья не найдена")
+
+  # одобренные видят все; свои скрытые — автор; все скрытые — админ
+  visible_condition = Comment.is_approved.is_(True)
+  if current_user is not None:
+    visible_condition = visible_condition | (
+      (Comment.user_id == current_user.id) | (current_user.role == "admin")
     )
-  )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found or inactive")
 
-  products_db = (
-    await db.scalars(
-      select(Product).where(
-        Product.category_id == category_id,
-        Product.is_active == True
+  raw = await fetch_comments_with_counts(
+    db,
+    (Comment.article_id == article.id) & visible_condition,
+  )
+
+  result = []
+  for item in raw:
+    user_vote = (
+      await get_user_vote(item["comment"].id, current_user.id, db)
+      if current_user is not None
+      else None
+    )
+    result.append(
+      build_comment_response(
+        item["comment"],
+        item["author_name"],
+        item["likes"],
+        item["dislikes"],
+        user_vote,
       )
     )
-  ).all()
-  return products_db
+  return result
 
 
-@router.get("/{product_id}")
-async def get_product(
-  product_id: int,
-  db: AsyncSessionDep
-) -> ProductResponse:
-  """
-  Возвращает детальную информацию о товаре по его ID.
-  """
-  product_db = await db.scalar(
-    select(Product).where(
-      Product.id == product_id,
-      Product.is_active == True
-    )
-  )
-  if product_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found or inactive")
-
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == product_db.category_id,
-      Category.is_active == True
-    )
-  )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
-
-  return product_db
-
-
-@router.put("/{product_id}")
-async def update_product(
-  product_id: int,
-  product_full_update: ProductFullUpdate,
+# Создать комментарий (только авторизованные) — сразу уходит на модерацию
+@router.post("/articles/{slug}/comments", status_code=status.HTTP_201_CREATED)
+async def create_comment(
+  slug: str,
+  comment_create: CommentCreate,
   db: AsyncSessionDep,
-  current_seller: CurrentSellerDep
-) -> ProductResponse:
-  """
-  Обновляет товар по его ID, если он принадлежит текущему пользователю.
-  """
-  product_db = await db.scalar(
-    select(Product).where(
-      Product.id == product_id,
-      Product.is_active == True
-    )
-  )
-  if product_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
-  if product_db.seller_id != current_seller.id:
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only update your own products")
+  current_user: CurrentUserDep,
+) -> CommentResponse:
+  article = await get_article_or_404(slug, db)
+  if not article.is_published:
+    raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Статья не найдена")
 
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == product_full_update.category_id,
-      Category.is_active == True
-    )
+  db_new_comment = Comment(
+    article_id=article.id,
+    user_id=current_user.id,
+    content=comment_create.content,
+    is_approved=False,
   )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
-
-  await db.execute(
-    update(Product).where(
-      Product.id == product_id
-    ).values(**product_full_update.model_dump())
-  )
+  db.add(db_new_comment)
   await db.commit()
-  await db.refresh(product_db)
-  return product_db
+  await db.refresh(db_new_comment)
+
+  return build_comment_response(db_new_comment, build_author_name(current_user), 0, 0, None)
 
 
-@router.delete("/{product_id}")
-async def delete_product(product_id: int, db: AsyncSessionDep, current_seller: CurrentSellerDep) -> dict:
-  """
-  Удаляет товар по его ID, если он принадлежит текущему пользователю.
-  """
-  product_db = await db.scalar(
-    select(Product).where(
-      Product.id == product_id,
-      Product.is_active == True
+# Редактировать комментарий (автор или админ)
+@router.patch("/comments/{comment_id}")
+async def update_comment(
+  comment_id: int,
+  comment_update: CommentUpdate,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> CommentResponse:
+  comment = await get_comment_or_404(comment_id, db)
+  ensure_can_edit(comment, current_user)
+
+  comment.content = comment_update.content
+  # правка возвращает комментарий на модерацию
+  comment.is_approved = False
+  comment.approved_at = None
+  await db.commit()
+  await db.refresh(comment)
+
+  author_name = await db.scalar(
+    select(author_name_expr()).where(User.id == comment.user_id)
+  )
+  likes, dislikes = await get_votes_count(comment.id, db)
+  user_vote = await get_user_vote(comment.id, current_user.id, db)
+  return build_comment_response(comment, author_name, likes, dislikes, user_vote)
+
+
+# Удалить комментарий (автор или админ) — это же «отклонение» у модерации
+@router.delete("/comments/{comment_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_comment(
+  comment_id: int,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> None:
+  comment = await get_comment_or_404(comment_id, db)
+  ensure_can_edit(comment, current_user)
+
+  await db.delete(comment)
+  await db.commit()
+
+
+# Одобрить комментарий (только админ)
+@router.patch("/comments/{comment_id}/approve")
+async def approve_comment(
+  comment_id: int,
+  db: AsyncSessionDep,
+  _: CurrentAdminDep,
+) -> CommentResponse:
+  comment = await get_comment_or_404(comment_id, db)
+  if comment.is_approved:
+    raise HTTPException(status.HTTP_409_CONFLICT, detail="Комментарий уже одобрен")
+
+  comment.is_approved = True
+  comment.approved_at = datetime.now(UTC)
+  await db.commit()
+  await db.refresh(comment)
+
+  author_name = await db.scalar(
+    select(author_name_expr()).where(User.id == comment.user_id)
+  )
+  likes, dislikes = await get_votes_count(comment.id, db)
+  return build_comment_response(comment, author_name, likes, dislikes, None)
+
+
+# Поставить лайк (только авторизованные)
+@router.post("/comments/{comment_id}/like", status_code=status.HTTP_201_CREATED)
+async def like_comment(
+  comment_id: int,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> dict:
+  comment = await get_comment_or_404(comment_id, db)
+  if not comment.is_approved:
+    raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Комментарий не найден")
+  return await set_vote(comment, current_user.id, True, db)
+
+
+# Снять лайк (только авторизованные)
+@router.delete("/comments/{comment_id}/like")
+async def unlike_comment(
+  comment_id: int,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> dict:
+  await get_comment_or_404(comment_id, db)
+  return await remove_vote(comment_id, current_user.id, True, db)
+
+
+# Поставить дизлайк (только авторизованные)
+@router.post("/comments/{comment_id}/dislike", status_code=status.HTTP_201_CREATED)
+async def dislike_comment(
+  comment_id: int,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> dict:
+  comment = await get_comment_or_404(comment_id, db)
+  if not comment.is_approved:
+    raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Комментарий не найден")
+  return await set_vote(comment, current_user.id, False, db)
+
+
+# Снять дизлайк (только авторизованные)
+@router.delete("/comments/{comment_id}/dislike")
+async def undo_dislike_comment(
+  comment_id: int,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> dict:
+  await get_comment_or_404(comment_id, db)
+  return await remove_vote(comment_id, current_user.id, False, db)
+
+
+async def set_vote(
+  comment: Comment,
+  user_id: int,
+  value: bool,
+  db: AsyncSessionDep,
+) -> dict:
+  """Ставит или переворачивает голос. Дубликат того же голоса — 409."""
+  comment_id = comment.id  # захватываем до commit
+
+  existing = await db.scalar(
+    select(CommentVote).where(
+      CommentVote.comment_id == comment_id,
+      CommentVote.user_id == user_id,
     )
   )
-  if product_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found or inactive")
-  if product_db.seller_id != current_seller.id:
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only delete your own products")
+  if existing is not None:
+    if existing.value == value:
+      raise HTTPException(status.HTTP_409_CONFLICT, detail="Вы уже проголосовали так")
+    existing.value = value  # смена мнения: дизлайк → лайк или обратно
+  else:
+    db.add(CommentVote(comment_id=comment_id, user_id=user_id, value=value))
 
-  product_db.is_active = False # Можно так: db.execute(update(Product).where(Product.id == product_id).values(is_active=False))
+  try:
+    await db.commit()
+  except IntegrityError:
+    await db.rollback()
+    raise HTTPException(status.HTTP_409_CONFLICT, detail="Вы уже проголосовали так")
+
+  likes, dislikes = await get_votes_count(comment_id, db)
+  return {
+    "likes_count": likes,
+    "dislikes_count": dislikes,
+    "is_liked_by_me": value is True,
+    "is_disliked_by_me": value is False,
+  }
+
+
+async def remove_vote(
+  comment_id: int,
+  user_id: int,
+  value: bool,
+  db: AsyncSessionDep,
+) -> dict:
+  """Снимает только свой голос нужного типа; другого типа — 404."""
+  existing = await db.scalar(
+    select(CommentVote).where(
+      CommentVote.comment_id == comment_id,
+      CommentVote.user_id == user_id,
+    )
+  )
+  if existing is None or existing.value != value:
+    detail = "Лайк не найден" if value else "Дизлайк не найден"
+    raise HTTPException(status.HTTP_404_NOT_FOUND, detail=detail)
+
+  await db.delete(existing)
   await db.commit()
-  return {"status": "success", "message": "Product marked as inactive"}
+  likes, dislikes = await get_votes_count(comment_id, db)
+  return {
+    "likes_count": likes,
+    "dislikes_count": dislikes,
+    "is_liked_by_me": False,
+    "is_disliked_by_me": False,
+  }

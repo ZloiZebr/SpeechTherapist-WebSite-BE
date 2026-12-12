@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from alembic import context
 
 # сюда надо будет добавить все мои модели!!
+from app.apps.reviews import models as reviews_models
 from app.apps.comments import models as comments_models
 from app.apps.articles import models as articles_models
 from app.apps.working_days import models as working_days_models

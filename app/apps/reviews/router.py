@@ -1,254 +1,352 @@
-from decimal import Decimal
+from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, select, update
+from fastapi import APIRouter, HTTPException, Query, status
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.apps.users.dependencies import CurrentSellerDep
+from app.apps.comments.utils import author_name_expr, build_author_name
+from app.apps.reviews.models import Review, ReviewVote
+from app.apps.reviews.schemas import (
+  RatingSummaryResponse,
+  ReviewCreate,
+  ReviewResponse,
+  ReviewUpdate,
+  ReviewsFilterParams,
+)
+from app.apps.reviews.utils import (
+  build_review_response,
+  ensure_can_edit_review,
+  get_rating_summary,
+  get_review_or_404,
+  get_user_vote,
+  get_votes_count,
+  has_attended_lesson,
+  votes_count_subqueries,
+)
+from app.apps.users.dependencies import CurrentAdminDep, CurrentUserDep, CurrentUserOptionalDep
+from app.apps.users.models import User
 from app.core.db.dependencies import AsyncSessionDep
-from app.apps.categories.models import Category
-from app.apps.products.models import Product
-from app.apps.products.schemas import (
-  ProductCreate,
-  ProductFilterParams,
-  ProductFullUpdate,
-  ProductList,
-  ProductResponse,
-)
 
-# Создаём маршрутизатор для товаров
-router = APIRouter(
-  prefix="/products",
-  tags=["products"],
-)
+router = APIRouter(tags=["reviews"])
 
 
-@router.get("")
-async def get_products(
+async def fetch_reviews_with_counts(
+  db: AsyncSession,
+  condition,
+  order: str = "rating_desc",
+) -> list[dict]:
+  """Общий запрос списка отзывов с именем автора и счётчиками голосов."""
+  likes_sq, dislikes_sq = votes_count_subqueries()
+  stmt = (
+    select(
+      Review,
+      author_name_expr(),
+      func.coalesce(likes_sq.c.n, 0),
+      func.coalesce(dislikes_sq.c.n, 0),
+    )
+    .join(User, Review.user_id == User.id)
+    .outerjoin(likes_sq, likes_sq.c.review_id == Review.id)
+    .outerjoin(dislikes_sq, dislikes_sq.c.review_id == Review.id)
+    .where(condition)
+  )
+  if order == "newest":
+    stmt = stmt.order_by(Review.created_at.desc())
+  elif order == "rating_asc":
+    stmt = stmt.order_by(Review.rating.asc(), Review.created_at.desc())
+  else:  # rating_desc — по умолчанию: сначала лучшие, внутри группы — свежие
+    stmt = stmt.order_by(Review.rating.desc(), Review.created_at.desc())
+
+  rows = await db.execute(stmt)
+  return [
+    {"review": review, "author_name": author_name, "likes": likes, "dislikes": dislikes}
+    for review, author_name, likes, dislikes in rows
+  ]
+
+
+# Средний рейтинг логопеда (публичный) — объявлено РАНЬШЕ /reviews/{review_id}!
+@router.get("/reviews/rating")
+async def get_rating(
   db: AsyncSessionDep,
-  params: Annotated[ProductFilterParams, Depends()], # FastAPI видит Depends(), заходит в нашу Pydantic-схему и смотрит на её поля, видит там Query, и берет их из URL.
-) -> ProductList:
-  """
-  Возвращает список всех товаров с поддержкой фильтров, пагинации и поиска.
-  """
-  # Формируем список фильтров
-  filters = [Product.is_active == True, Category.is_active == True]
+) -> RatingSummaryResponse:
+  return await get_rating_summary(db)
 
-  if params.category_id is not None:
-    filters.append(Product.category_id == params.category_id)
-  if params.search is not None:
-    search_value = params.search.strip()
-    if search_value:
-      filters.append(Product.name.icontains(search_value) | Product.description.icontains(search_value)) # Можно так: filters.append(ProductModel.name.ilike(f"%{search_value}%"))
-  # Не все СУБД поддерживают ILIKE, более универсальный подход:
-  # if params.search is not None:
-  #   search_value = params.search.strip().lower()
-  #   if search_value:
-  #     filters.append(func.lower(ProductModel.name).contains(search_value)) # Можно так: filters.append(func.lower(ProductModel.name).like(f"%{search_value}%"))
-  if params.min_price is not None:
-    filters.append(Product.price >= params.min_price)
-  if params.max_price is not None:
-    filters.append(Product.price <= params.max_price)
-  if params.in_stock is not None:
-    filters.append(Product.stock > 0 if params.in_stock else Product.stock == 0)
-  if params.seller_id is not None:
-    filters.append(Product.seller_id == params.seller_id)
 
-  # Подсчёт общего количества с учётом фильтров
-  total_stmt = (
-    select(func.count())
-    .select_from(Product)
-    .join(Category)
-    .where(*filters)
+# Очередь на модерацию (только админ) — объявлено РАНЬШЕ /reviews/{review_id}!
+@router.get("/reviews/pending")
+async def get_pending_reviews(
+  db: AsyncSessionDep,
+  _: CurrentAdminDep,
+) -> list[ReviewResponse]:
+  raw = await fetch_reviews_with_counts(db, Review.is_approved.is_(False))
+  return [
+    build_review_response(item["review"], item["author_name"], item["likes"], item["dislikes"], None)
+    for item in raw
+  ]
+
+
+# Список отзывов (публичный; скрытые видят только их автор и админ)
+@router.get("/reviews")
+async def get_reviews(
+  db: AsyncSessionDep,
+  current_user: CurrentUserOptionalDep,
+  filters: Annotated[ReviewsFilterParams, Query()],
+) -> list[ReviewResponse]:
+  # одобренные видят все; свои скрытые — автор; все скрытые — админ
+  visible_condition = Review.is_approved.is_(True)
+  if current_user is not None:
+    visible_condition = visible_condition | (
+      (Review.user_id == current_user.id) | (current_user.role == "admin")
+    )
+
+  raw = await fetch_reviews_with_counts(db, visible_condition, filters.order)
+
+  result = []
+  for item in raw:
+    user_vote = (
+      await get_user_vote(item["review"].id, current_user.id, db)
+      if current_user is not None
+      else None
+    )
+    result.append(
+      build_review_response(
+        item["review"],
+        item["author_name"],
+        item["likes"],
+        item["dislikes"],
+        user_vote,
+      )
+    )
+  return result
+
+
+# Создать отзыв (только посетивший занятие) — сразу уходит на модерацию
+@router.post("/reviews", status_code=status.HTTP_201_CREATED)
+async def create_review(
+  review_create: ReviewCreate,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> ReviewResponse:
+  if not await has_attended_lesson(current_user.id, db):
+    raise HTTPException(
+      status.HTTP_403_FORBIDDEN,
+      detail="Отзыв можно оставить только после посещённого занятия",
+    )
+
+  db_new_review = Review(
+    user_id=current_user.id,
+    rating=review_create.rating,
+    content=review_create.content,
+    is_approved=False,
   )
-  total = await db.scalar(total_stmt)
+  db.add(db_new_review)
+  try:
+    await db.commit()
+  except IntegrityError:
+    await db.rollback()
+    raise HTTPException(status.HTTP_409_CONFLICT, detail="Вы уже оставили отзыв")
 
-  # Формируем логику сортировки
-  if params.sort_by_date == "oldest":
-    sort_order = Product.created_at.asc() # Можно без .asc()
-  elif params.sort_by_date == "newest":
-    sort_order = Product.created_at.desc()
+  await db.refresh(db_new_review)
+  return build_review_response(db_new_review, build_author_name(current_user), 0, 0, None)
+
+
+# Редактировать свой отзыв (только автор) — правка возвращает на модерацию
+@router.patch("/reviews/{review_id}")
+async def update_review(
+  review_id: int,
+  review_update: ReviewUpdate,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> ReviewResponse:
+  review = await get_review_or_404(review_id, db)
+  if review.user_id != current_user.id:
+    raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Можно изменять только свой отзыв")
+
+  review.rating = review_update.rating
+  review.content = review_update.content
+  # правка возвращает отзыв на модерацию
+  review.is_approved = False
+  review.rejection_reason = None
+  review.approved_at = None
+  await db.commit()
+  await db.refresh(review)
+
+  author_name = await db.scalar(
+    select(author_name_expr()).where(User.id == review.user_id)
+  )
+  likes, dislikes = await get_votes_count(review.id, db)
+  user_vote = await get_user_vote(review.id, current_user.id, db)
+  return build_review_response(review, author_name, likes, dislikes, user_vote)
+
+
+# Удалить отзыв (автор или админ) — это же «отклонение» у модерации
+@router.delete("/reviews/{review_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_review(
+  review_id: int,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> None:
+  review = await get_review_or_404(review_id, db)
+  ensure_can_edit_review(review, current_user)
+
+  await db.delete(review)
+  await db.commit()
+
+
+# Одобрить отзыв (только админ)
+@router.patch("/reviews/{review_id}/approve")
+async def approve_review(
+  review_id: int,
+  db: AsyncSessionDep,
+  _: CurrentAdminDep,
+) -> ReviewResponse:
+  review = await get_review_or_404(review_id, db)
+  if review.is_approved:
+    raise HTTPException(status.HTTP_409_CONFLICT, detail="Отзыв уже одобрен")
+
+  review.is_approved = True
+  review.approved_at = datetime.now(UTC)
+  await db.commit()
+  await db.refresh(review)
+
+  author_name = await db.scalar(
+    select(author_name_expr()).where(User.id == review.user_id)
+  )
+  likes, dislikes = await get_votes_count(review.id, db)
+  return build_review_response(review, author_name, likes, dislikes, None)
+
+# Отклонить отзыв (только админ) — с обязательной причиной
+@router.patch("/reviews/{review_id}/reject")
+async def reject_review(
+  review_id: int,
+  reason: Annotated[str, Query(min_length=5, max_length=500)],
+  db: AsyncSessionDep,
+  _: CurrentAdminDep,
+) -> ReviewResponse:
+  review = await get_review_or_404(review_id, db)
+  if review.is_approved:
+    raise HTTPException(status.HTTP_409_CONFLICT, detail="Отзыв уже одобрен")
+
+  review.is_approved = False
+  review.rejection_reason = reason
+  await db.commit()
+  await db.refresh(review)
+
+  author_name = await db.scalar(
+    select(author_name_expr()).where(User.id == review.user_id)
+  )
+  likes, dislikes = await get_votes_count(review.id, db)
+  return build_review_response(review, author_name, likes, dislikes, None)
+
+# Поставить лайк (только одобренные отзывы)
+@router.post("/reviews/{review_id}/like", status_code=status.HTTP_201_CREATED)
+async def like_review(
+  review_id: int,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> dict:
+  review = await get_review_or_404(review_id, db)
+  if not review.is_approved:
+    raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Отзыв не найден")
+  return await set_vote(review, current_user.id, True, db)
+
+
+# Снять лайк
+@router.delete("/reviews/{review_id}/like")
+async def unlike_review(
+  review_id: int,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> dict:
+  await get_review_or_404(review_id, db)
+  return await remove_vote(review_id, current_user.id, True, db)
+
+
+# Поставить дизлайк (только одобренные отзывы)
+@router.post("/reviews/{review_id}/dislike", status_code=status.HTTP_201_CREATED)
+async def dislike_review(
+  review_id: int,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> dict:
+  review = await get_review_or_404(review_id, db)
+  if not review.is_approved:
+    raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Отзыв не найден")
+  return await set_vote(review, current_user.id, False, db)
+
+
+# Снять дизлайк
+@router.delete("/reviews/{review_id}/dislike")
+async def undo_dislike_review(
+  review_id: int,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> dict:
+  await get_review_or_404(review_id, db)
+  return await remove_vote(review_id, current_user.id, False, db)
+
+
+async def set_vote(
+  review: Review,
+  user_id: int,
+  value: bool,
+  db: AsyncSession,
+) -> dict:
+  """Ставит или переворачивает голос. Дубликат того же голоса — 409."""
+  review_id = review.id  # захватываем до commit
+
+  existing = await db.scalar(
+    select(ReviewVote).where(
+      ReviewVote.review_id == review_id,
+      ReviewVote.user_id == user_id,
+    )
+  )
+  if existing is not None:
+    if existing.value == value:
+      raise HTTPException(status.HTTP_409_CONFLICT, detail="Вы уже проголосовали так")
+    existing.value = value  # смена мнения: дизлайк → лайк или обратно
   else:
-    # Если в URL ничего не передали (None)
-    sort_order = Product.id.asc() # Можно без .asc() # Можно указать .desc() - обычно в магазинах ID тоже по убыванию (новое сверху)
+    db.add(ReviewVote(review_id=review_id, user_id=user_id, value=value))
 
-  # Выборка товаров с фильтрами и пагинацией
-  products_stmt = (
-    select(Product)
-    .join(Category)
-    .where(*filters)
-    .order_by(sort_order)
-    .offset((params.page - 1) * params.page_size)
-    .limit(params.page_size)
-  )
-  items = (await db.scalars(products_stmt)).all()
+  try:
+    await db.commit()
+  except IntegrityError:
+    await db.rollback()
+    raise HTTPException(status.HTTP_409_CONFLICT, detail="Вы уже проголосовали так")
+
+  likes, dislikes = await get_votes_count(review_id, db)
   return {
-    "items": items,
-    "total": total,
-    "page": params.page,
-    "page_size": params.page_size,
+    "likes_count": likes,
+    "dislikes_count": dislikes,
+    "is_liked_by_me": value is True,
+    "is_disliked_by_me": value is False,
   }
 
 
-@router.get("/my")
-async def get_my_products(
-  current_seller: CurrentSellerDep,
-  db: AsyncSessionDep
-) -> list[ProductResponse]:
-  """
-  Возвращает список всех товаров текущего пользователя (включая неактивные).
-  """
-  return (
-    await db.scalars(
-      select(Product)
-      .where(Product.seller_id == current_seller.id)
-    )
-  ).all()
-
-
-@router.post("", status_code=status.HTTP_201_CREATED)
-async def create_product(
-  product_create: ProductCreate,
-  db: AsyncSessionDep,
-  current_seller: CurrentSellerDep
-) -> ProductResponse:
-  """
-  Создаёт новый товар, привязанный к текущему пользователю.
-  """
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == product_create.category_id,
-      Category.is_active == True
+async def remove_vote(
+  review_id: int,
+  user_id: int,
+  value: bool,
+  db: AsyncSession,
+) -> dict:
+  """Снимает только свой голос нужного типа; другого типа — 404."""
+  existing = await db.scalar(
+    select(ReviewVote).where(
+      ReviewVote.review_id == review_id,
+      ReviewVote.user_id == user_id,
     )
   )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
+  if existing is None or existing.value != value:
+    detail = "Лайк не найден" if value else "Дизлайк не найден"
+    raise HTTPException(status.HTTP_404_NOT_FOUND, detail=detail)
 
-  new_product_db = Product(**product_create.model_dump(), seller_id=current_seller.id)
-  db.add(new_product_db)
+  await db.delete(existing)
   await db.commit()
-  return new_product_db
-# Для 37-38 стр. кода:
-# Механизм кэширования (use_cache=True)
-# Когда FastAPI видит, что несколько зависимостей в одном запросе ссылаются на один и тот же get_async_db, он делает следующее:
-# Вызывает get_async_db в первый раз, получает сессию и сохраняет её в «словарь-кэш» текущего запроса.
-# Когда следующая функция (например, наш эндпоинт) просит ту же зависимость, FastAPI просто берет её из этого кэша и отдает ту же самую сессию.
-# По умолчанию параметр use_cache в Depends всегда равен True
-
-
-@router.get("/category/{category_id}")
-async def get_products_by_category(
-  category_id: int,
-  db: AsyncSessionDep
-) -> list[ProductResponse]:
-  """
-  Возвращает список товаров в указанной категории по её ID.
-  """
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == category_id,
-      Category.is_active == True
-    )
-  )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found or inactive")
-
-  products_db = (
-    await db.scalars(
-      select(Product).where(
-        Product.category_id == category_id,
-        Product.is_active == True
-      )
-    )
-  ).all()
-  return products_db
-
-
-@router.get("/{product_id}")
-async def get_product(
-  product_id: int,
-  db: AsyncSessionDep
-) -> ProductResponse:
-  """
-  Возвращает детальную информацию о товаре по его ID.
-  """
-  product_db = await db.scalar(
-    select(Product).where(
-      Product.id == product_id,
-      Product.is_active == True
-    )
-  )
-  if product_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found or inactive")
-
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == product_db.category_id,
-      Category.is_active == True
-    )
-  )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
-
-  return product_db
-
-
-@router.put("/{product_id}")
-async def update_product(
-  product_id: int,
-  product_full_update: ProductFullUpdate,
-  db: AsyncSessionDep,
-  current_seller: CurrentSellerDep
-) -> ProductResponse:
-  """
-  Обновляет товар по его ID, если он принадлежит текущему пользователю.
-  """
-  product_db = await db.scalar(
-    select(Product).where(
-      Product.id == product_id,
-      Product.is_active == True
-    )
-  )
-  if product_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
-  if product_db.seller_id != current_seller.id:
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only update your own products")
-
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == product_full_update.category_id,
-      Category.is_active == True
-    )
-  )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
-
-  await db.execute(
-    update(Product).where(
-      Product.id == product_id
-    ).values(**product_full_update.model_dump())
-  )
-  await db.commit()
-  await db.refresh(product_db)
-  return product_db
-
-
-@router.delete("/{product_id}")
-async def delete_product(product_id: int, db: AsyncSessionDep, current_seller: CurrentSellerDep) -> dict:
-  """
-  Удаляет товар по его ID, если он принадлежит текущему пользователю.
-  """
-  product_db = await db.scalar(
-    select(Product).where(
-      Product.id == product_id,
-      Product.is_active == True
-    )
-  )
-  if product_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found or inactive")
-  if product_db.seller_id != current_seller.id:
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only delete your own products")
-
-  product_db.is_active = False # Можно так: db.execute(update(Product).where(Product.id == product_id).values(is_active=False))
-  await db.commit()
-  return {"status": "success", "message": "Product marked as inactive"}
+  likes, dislikes = await get_votes_count(review_id, db)
+  return {
+    "likes_count": likes,
+    "dislikes_count": dislikes,
+    "is_liked_by_me": False,
+    "is_disliked_by_me": False,
+  }

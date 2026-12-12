@@ -11,6 +11,7 @@ from app.core.db.session import Base
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
   from apps.services.models import UserService
+  from apps.articles.models import Article
 
 class User(Base):
   __tablename__ = "users"
@@ -25,6 +26,7 @@ class User(Base):
 
   services: Mapped[list["UserService"]] = relationship(back_populates="user",cascade="all, delete-orphan")
   children: Mapped[list["Child"]] = relationship(back_populates="parent")
+  articles: Mapped[list["Article"]] = relationship(back_populates="author")
 
 class Child(Base):
   __tablename__ = "children"
@@ -62,7 +64,3 @@ class RefreshSession(Base):
     DateTime(timezone=True), # Если не используем timezone=True, то, например: сервер в Германии запишет 12:00, cервер в Японии запишет 20:00, хотя событие произошло одновременно. С timezone=True всё всегда приводится к единому стандарту UTC.
     default=lambda: datetime.now(UTC)
   )
-
-# id    user_id         jti                                    created_at
-# 1     5               qeqweq-qweewq-231321qew-ewq21          2025-01-02T14:45
-# 2     12              dabuiu-qweewq-231321qew-ewq21          2025-01-02T14:45

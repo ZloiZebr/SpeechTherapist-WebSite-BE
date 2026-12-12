@@ -1,254 +1,177 @@
-from decimal import Decimal
-from typing import Annotated
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 
-from app.apps.users.dependencies import CurrentSellerDep
+from app.apps.articles.models import Article, ArticleLike
+from app.apps.articles.schemas import (
+  ArticleCreate,
+  ArticleResponse,
+  ArticleShortResponse,
+  ArticleUpdate,
+)
+from app.apps.articles.utils import (
+  get_article_or_404,
+  get_likes_count,
+  is_liked_by_user,
+  likes_count_subquery,
+)
+from app.apps.users.dependencies import CurrentAdminDep, CurrentUserDep, CurrentUserOptionalDep
 from app.core.db.dependencies import AsyncSessionDep
-from app.apps.categories.models import Category
-from app.apps.products.models import Product
-from app.apps.products.schemas import (
-  ProductCreate,
-  ProductFilterParams,
-  ProductFullUpdate,
-  ProductList,
-  ProductResponse,
-)
 
-# Создаём маршрутизатор для товаров
-router = APIRouter(
-  prefix="/products",
-  tags=["products"],
-)
+router = APIRouter(prefix="/articles", tags=["articles"])
 
 
+# Список опубликованных статей (публичный)
 @router.get("")
-async def get_products(
+async def get_articles(db: AsyncSessionDep) -> list[ArticleShortResponse]:
+  likes_sq = likes_count_subquery()
+  rows = await db.execute(
+    select(Article, func.coalesce(likes_sq.c.likes_count, 0).label("likes_count"))
+    .outerjoin(likes_sq, likes_sq.c.article_id == Article.id)
+    .where(Article.is_published.is_(True))
+    .order_by(Article.published_at.desc().nullslast(), Article.created_at.desc())
+  )
+  result = []
+  for article, likes_count in rows:
+    article.likes_count = likes_count  # вычисляемое поле — дописываем объекту
+    result.append(article)
+  return result
+
+
+# Детальная статья (публичная, черновик видит только админ)
+@router.get("/{slug}")
+async def get_article(
+  slug: str,
   db: AsyncSessionDep,
-  params: Annotated[ProductFilterParams, Depends()], # FastAPI видит Depends(), заходит в нашу Pydantic-схему и смотрит на её поля, видит там Query, и берет их из URL.
-) -> ProductList:
-  """
-  Возвращает список всех товаров с поддержкой фильтров, пагинации и поиска.
-  """
-  # Формируем список фильтров
-  filters = [Product.is_active == True, Category.is_active == True]
+  current_user: CurrentUserOptionalDep,
+) -> ArticleResponse:
+  article = await get_article_or_404(slug, db)
+  if not article.is_published and (current_user is None or current_user.role != "admin"):
+    raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Статья не найдена")
 
-  if params.category_id is not None:
-    filters.append(Product.category_id == params.category_id)
-  if params.search is not None:
-    search_value = params.search.strip()
-    if search_value:
-      filters.append(Product.name.icontains(search_value) | Product.description.icontains(search_value)) # Можно так: filters.append(ProductModel.name.ilike(f"%{search_value}%"))
-  # Не все СУБД поддерживают ILIKE, более универсальный подход:
-  # if params.search is not None:
-  #   search_value = params.search.strip().lower()
-  #   if search_value:
-  #     filters.append(func.lower(ProductModel.name).contains(search_value)) # Можно так: filters.append(func.lower(ProductModel.name).like(f"%{search_value}%"))
-  if params.min_price is not None:
-    filters.append(Product.price >= params.min_price)
-  if params.max_price is not None:
-    filters.append(Product.price <= params.max_price)
-  if params.in_stock is not None:
-    filters.append(Product.stock > 0 if params.in_stock else Product.stock == 0)
-  if params.seller_id is not None:
-    filters.append(Product.seller_id == params.seller_id)
-
-  # Подсчёт общего количества с учётом фильтров
-  total_stmt = (
-    select(func.count())
-    .select_from(Product)
-    .join(Category)
-    .where(*filters)
-  )
-  total = await db.scalar(total_stmt)
-
-  # Формируем логику сортировки
-  if params.sort_by_date == "oldest":
-    sort_order = Product.created_at.asc() # Можно без .asc()
-  elif params.sort_by_date == "newest":
-    sort_order = Product.created_at.desc()
-  else:
-    # Если в URL ничего не передали (None)
-    sort_order = Product.id.asc() # Можно без .asc() # Можно указать .desc() - обычно в магазинах ID тоже по убыванию (новое сверху)
-
-  # Выборка товаров с фильтрами и пагинацией
-  products_stmt = (
-    select(Product)
-    .join(Category)
-    .where(*filters)
-    .order_by(sort_order)
-    .offset((params.page - 1) * params.page_size)
-    .limit(params.page_size)
-  )
-  items = (await db.scalars(products_stmt)).all()
-  return {
-    "items": items,
-    "total": total,
-    "page": params.page,
-    "page_size": params.page_size,
-  }
-
-
-@router.get("/my")
-async def get_my_products(
-  current_seller: CurrentSellerDep,
-  db: AsyncSessionDep
-) -> list[ProductResponse]:
-  """
-  Возвращает список всех товаров текущего пользователя (включая неактивные).
-  """
-  return (
-    await db.scalars(
-      select(Product)
-      .where(Product.seller_id == current_seller.id)
+  if article.is_published:
+    # атомарный инкремент просмотров прямо в БД
+    await db.execute(
+      update(Article)
+      .where(Article.id == article.id)
+      .values(views_count=Article.views_count + 1)
     )
-  ).all()
+    await db.commit()
+    await db.refresh(article)
+
+  article.likes_count = await get_likes_count(article.id, db)
+  article.is_liked_by_me = (
+    await is_liked_by_user(article.id, current_user.id, db)
+    if current_user is not None
+    else False
+  )
+  return article
 
 
+# Создание статьи (только админ)
 @router.post("", status_code=status.HTTP_201_CREATED)
-async def create_product(
-  product_create: ProductCreate,
+async def create_article(
+  article_create: ArticleCreate,
   db: AsyncSessionDep,
-  current_seller: CurrentSellerDep
-) -> ProductResponse:
-  """
-  Создаёт новый товар, привязанный к текущему пользователю.
-  """
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == product_create.category_id,
-      Category.is_active == True
-    )
+  admin: CurrentAdminDep,
+) -> ArticleResponse:
+  db_new_article = Article(
+    **article_create.model_dump(),
+    author_id=admin.id,
   )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
-
-  new_product_db = Product(**product_create.model_dump(), seller_id=current_seller.id)
-  db.add(new_product_db)
-  await db.commit()
-  return new_product_db
-# Для 37-38 стр. кода:
-# Механизм кэширования (use_cache=True)
-# Когда FastAPI видит, что несколько зависимостей в одном запросе ссылаются на один и тот же get_async_db, он делает следующее:
-# Вызывает get_async_db в первый раз, получает сессию и сохраняет её в «словарь-кэш» текущего запроса.
-# Когда следующая функция (например, наш эндпоинт) просит ту же зависимость, FastAPI просто берет её из этого кэша и отдает ту же самую сессию.
-# По умолчанию параметр use_cache в Depends всегда равен True
-
-
-@router.get("/category/{category_id}")
-async def get_products_by_category(
-  category_id: int,
-  db: AsyncSessionDep
-) -> list[ProductResponse]:
-  """
-  Возвращает список товаров в указанной категории по её ID.
-  """
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == category_id,
-      Category.is_active == True
-    )
-  )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found or inactive")
-
-  products_db = (
-    await db.scalars(
-      select(Product).where(
-        Product.category_id == category_id,
-        Product.is_active == True
-      )
-    )
-  ).all()
-  return products_db
+  if article_create.is_published:
+    db_new_article.published_at = datetime.now(UTC)
+  db.add(db_new_article)
+  try:
+    await db.commit()
+  except IntegrityError:
+    await db.rollback()
+    raise HTTPException(status.HTTP_409_CONFLICT, detail="Статья с таким slug уже существует")
+  await db.refresh(db_new_article)
+  db_new_article.likes_count = 0
+  db_new_article.is_liked_by_me = False
+  return db_new_article
 
 
-@router.get("/{product_id}")
-async def get_product(
-  product_id: int,
-  db: AsyncSessionDep
-) -> ProductResponse:
-  """
-  Возвращает детальную информацию о товаре по его ID.
-  """
-  product_db = await db.scalar(
-    select(Product).where(
-      Product.id == product_id,
-      Product.is_active == True
-    )
-  )
-  if product_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found or inactive")
-
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == product_db.category_id,
-      Category.is_active == True
-    )
-  )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
-
-  return product_db
-
-
-@router.put("/{product_id}")
-async def update_product(
-  product_id: int,
-  product_full_update: ProductFullUpdate,
+# Редактирование статьи (только админ)
+@router.patch("/{slug}")
+async def update_article(
+  slug: str,
+  article_update: ArticleUpdate,
   db: AsyncSessionDep,
-  current_seller: CurrentSellerDep
-) -> ProductResponse:
-  """
-  Обновляет товар по его ID, если он принадлежит текущему пользователю.
-  """
-  product_db = await db.scalar(
-    select(Product).where(
-      Product.id == product_id,
-      Product.is_active == True
-    )
-  )
-  if product_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
-  if product_db.seller_id != current_seller.id:
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only update your own products")
+  admin: CurrentAdminDep,
+) -> ArticleResponse:
+  article = await get_article_or_404(slug, db)
+  data = article_update.model_dump(exclude_unset=True)
 
-  category_db = await db.scalar(
-    select(Category).where(
-      Category.id == product_full_update.category_id,
-      Category.is_active == True
-    )
-  )
-  if category_db is None:
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
+  # публикация впервые — фиксируем момент
+  if data.get("is_published") and article.published_at is None:
+    article.published_at = datetime.now(UTC)
 
-  await db.execute(
-    update(Product).where(
-      Product.id == product_id
-    ).values(**product_full_update.model_dump())
-  )
+  for field, value in data.items():
+    setattr(article, field, value)
   await db.commit()
-  await db.refresh(product_db)
-  return product_db
+  await db.refresh(article)
+  article.likes_count = await get_likes_count(article.id, db)
+  article.is_liked_by_me = await is_liked_by_user(article.id, admin.id, db)
+  return article
 
 
-@router.delete("/{product_id}")
-async def delete_product(product_id: int, db: AsyncSessionDep, current_seller: CurrentSellerDep) -> dict:
-  """
-  Удаляет товар по его ID, если он принадлежит текущему пользователю.
-  """
-  product_db = await db.scalar(
-    select(Product).where(
-      Product.id == product_id,
-      Product.is_active == True
+# Удаление статьи (только админ) — лайки уйдут каскадом
+@router.delete("/{slug}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_article(
+  slug: str,
+  db: AsyncSessionDep,
+  _: CurrentAdminDep,
+) -> None:
+  article = await get_article_or_404(slug, db)
+  await db.delete(article)
+  await db.commit()
+
+
+# Поставить лайк (только авторизованные)
+@router.post("/{slug}/like", status_code=status.HTTP_201_CREATED)
+async def like_article(
+  slug: str,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> dict:
+  article = await get_article_or_404(slug, db)
+  if not article.is_published:
+    raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Статья не найдена")
+
+  article_id = article.id  # захватываем до commit
+  db.add(ArticleLike(article_id=article_id, user_id=current_user.id))
+  try:
+    await db.commit()
+  except IntegrityError:
+    await db.rollback()
+    raise HTTPException(status.HTTP_409_CONFLICT, detail="Вы уже лайкнули эту статью")
+
+  return {"likes_count": await get_likes_count(article_id, db), "is_liked_by_me": True}
+
+
+# Снять лайк (только авторизованные)
+@router.delete("/{slug}/like")
+async def unlike_article(
+  slug: str,
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> dict:
+  article = await get_article_or_404(slug, db)
+  article_id = article.id  # захватываем до commit
+  result = await db.execute(
+    select(ArticleLike).where(
+      ArticleLike.article_id == article_id,
+      ArticleLike.user_id == current_user.id,
     )
   )
-  if product_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found or inactive")
-  if product_db.seller_id != current_seller.id:
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only delete your own products")
+  like = result.scalar_one_or_none()
+  if like is None:
+    raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Лайк не найден")
 
-  product_db.is_active = False # Можно так: db.execute(update(Product).where(Product.id == product_id).values(is_active=False))
+  await db.delete(like)
   await db.commit()
-  return {"status": "success", "message": "Product marked as inactive"}
+  return {"likes_count": await get_likes_count(article_id, db), "is_liked_by_me": False}

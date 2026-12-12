@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 
+from app.apps.articles.router import router as articles_router
 from app.apps.working_days.router import router as working_days_router
 from app.apps.booking.router import router as booking_router
 from app.apps.services.router import router as services_router
@@ -13,6 +14,7 @@ app = FastAPI(
 )
 
 # Подключаем маршруты категорий и товаров
+app.include_router(articles_router)
 app.include_router(working_days_router)
 app.include_router(booking_router)
 app.include_router(services_router)

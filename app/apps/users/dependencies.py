@@ -73,3 +73,39 @@ async def get_current_admin(current_user: CurrentUserDep) -> User:
   return current_user
 
 CurrentAdminDep = Annotated[User, Depends(get_current_admin)]
+
+oauth2_scheme_optional = OAuth2PasswordBearer(tokenUrl="users/token", auto_error=False)
+
+
+async def get_current_user_optional(
+  access_token: Annotated[str | None, Depends(oauth2_scheme_optional)],
+  db: AsyncSessionDep,
+) -> User | None:
+  """
+  Мягкая аутентификация: возвращает пользователя, если токен валиден,
+  иначе None (гость). Никогда не бросает 401 сама.
+  """
+  if access_token is None:
+    return None
+
+  try:
+    payload = jwt.decode(
+      jwt=access_token,
+      key=settings.SECRET_KEY,
+      algorithms=[settings.ALGORITHM]
+    )
+  except jwt.PyJWTError:
+    return None  # битый или просроченный токен = просто гость, не ошибка
+
+  user_id: str | None = payload.get("sub")
+  token_type: str | None = payload.get("token_type")
+
+  if token_type != "access" or not user_id:
+    return None
+
+  user = await db.get(User, int(user_id))
+  if not user or not user.is_active:
+    return None
+  return user
+
+CurrentUserOptionalDep = Annotated[User | None, Depends(get_current_user_optional)]

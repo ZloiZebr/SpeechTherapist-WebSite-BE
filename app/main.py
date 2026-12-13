@@ -7,6 +7,7 @@ from app.apps.working_days.router import router as working_days_router
 from app.apps.booking.router import router as booking_router
 from app.apps.services.router import router as services_router
 from app.apps.users.router import router as users_router
+from fastapi.middleware.cors import CORSMiddleware
 
 
 # Создаём приложение FastAPI
@@ -15,6 +16,13 @@ app = FastAPI(
   version="0.0.1",
 )
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 # Подключаем маршруты категорий и товаров
 app.include_router(feedback_router)
 app.include_router(reviews_router)

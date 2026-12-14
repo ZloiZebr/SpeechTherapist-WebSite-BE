@@ -52,26 +52,33 @@ async def login(
   db: AsyncSessionDep
 ) -> dict:
   """
-  Аутентифицирует пользователя и возвращает JWT (OAuth2 совместимые): access_token с id и role, refresh_token с id.
+  Аутентифицирует пользователя и возвращает JWT (OAuth2 совместимые).
   В качестве username ожидается email пользователя.
   """
-  user = await authenticate_user(
-    form_data.username,
-    form_data.password,
-    db
-  )
+  db_user = await db.scalar(select(User).where(User.email == form_data.username))
 
-  if user is None:
+  if db_user is None:
+    raise HTTPException(
+      status_code=status.HTTP_404_NOT_FOUND,
+      detail="Пользователь с таким email не зарегистрирован",
+    )
+
+  if not verify_password(form_data.password, db_user.hashed_password):
     raise HTTPException(
       status_code=status.HTTP_401_UNAUTHORIZED,
-      detail="Invalid credentials",
-      headers={"WWW-Authenticate": "Bearer"},
+      detail="Неверно введён пароль",
     )
-  access_token = create_access_token({"sub": str(user.id), "role": user.role})
-  refresh_token, jti = create_refresh_token({"sub": str(user.id)})
 
-  # Записываем сессию в базу
-  db.add(RefreshSession(user_id=user.id, jti=jti))
+  if not db_user.is_active:
+    raise HTTPException(
+      status_code=status.HTTP_403_FORBIDDEN,
+      detail="Аккаунт заблокирован",
+    )
+
+  access_token = create_access_token({"sub": str(db_user.id), "role": db_user.role})
+  refresh_token, jti = create_refresh_token({"sub": str(db_user.id)})
+
+  db.add(RefreshSession(user_id=db_user.id, jti=jti))
   await db.commit()
   return {"access_token": access_token, "refresh_token": refresh_token, "token_type": "bearer"}
 

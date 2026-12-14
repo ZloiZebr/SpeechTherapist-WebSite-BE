@@ -1,4 +1,7 @@
 from fastapi import FastAPI
+from pathlib import Path
+from fastapi.staticfiles import StaticFiles
+from app.apps.media.router import router as media_router
 from app.apps.feedback.router import router as feedback_router
 from app.apps.reviews.router import router as reviews_router
 from app.apps.comments.router import router as comments_router
@@ -23,7 +26,13 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-# Подключаем маршруты категорий и товаров
+
+UPLOAD_DIR = Path("uploads")
+UPLOAD_DIR.mkdir(exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+
+# Подключаем маршруты 
+app.include_router(media_router)
 app.include_router(feedback_router)
 app.include_router(reviews_router)
 app.include_router(comments_router)

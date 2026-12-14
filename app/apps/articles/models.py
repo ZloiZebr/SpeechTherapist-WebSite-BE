@@ -9,6 +9,7 @@ from app.core.db.session import Base
 
 if TYPE_CHECKING:
   from apps.users.models import User
+  from apps.media.models import MediaItem
 
 
 class Article(Base):
@@ -29,6 +30,8 @@ class Article(Base):
 
   created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
   updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+  media: Mapped[list["MediaItem"]] = relationship(back_populates="article")
 
 class ArticleLike(Base):
   """Лайк статьи пользователем. Один пользователь — один лайк на статью."""

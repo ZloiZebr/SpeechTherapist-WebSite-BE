@@ -1,3 +1,4 @@
+from datetime import date
 from typing import Annotated
 
 import jwt
@@ -8,8 +9,8 @@ from sqlalchemy import delete, func, select
 from app.apps.users.auth import authenticate_user, create_access_token, create_refresh_token, hash_password, verify_password
 from app.apps.users.dependencies import CurrentAdminDep, CurrentUserDep 
 from app.core.db.dependencies import AsyncSessionDep
-from app.apps.users.models import RefreshSession, User
-from app.apps.users.schemas import AdminRoleUpdate, UserCreate, UserResponse,UserProfileUpdate, PasswordChange
+from app.apps.users.models import RefreshSession, User, Child
+from app.apps.users.schemas import AdminRoleUpdate, UserCreate, UserResponse,UserProfileUpdate, PasswordChange, ChildCreate, ChildResponse, ChildUpdate
 from app.core.config import settings
 
 router = APIRouter(
@@ -311,3 +312,82 @@ async def deactivate_user(
   await db.execute(delete(RefreshSession).where(RefreshSession.user_id == user_db.id))
   await db.commit()
   return {"status": "success", "message": "Пользователь деактивирован"}
+
+@router.get("/me/children", response_model=list[ChildResponse])
+async def get_my_children(
+    current_user: CurrentUserDep,
+    db: AsyncSessionDep,
+) -> list[Child]:
+    """Возвращает всех детей текущего пользователя."""
+    children = (
+        await db.scalars(
+            select(Child)
+            .where(Child.parent_id == current_user.id)
+            .order_by(Child.birth_date)
+        )
+    ).all()
+    return list(children)
+
+
+@router.post("/me/children", response_model=ChildResponse, status_code=status.HTTP_201_CREATED)
+async def create_child(
+    child_create: ChildCreate,
+    current_user: CurrentUserDep,
+    db: AsyncSessionDep,
+) -> Child:
+    """Добавляет ребёнка текущему пользователю."""
+    if child_create.birth_date > date.today():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Дата рождения не может быть в будущем",
+        )
+
+    child = Child(
+        parent_id=current_user.id,
+        name=child_create.name,
+        surname=child_create.surname,
+        birth_date=child_create.birth_date,
+    )
+    db.add(child)
+    await db.commit()
+    await db.refresh(child)
+    return child
+
+
+@router.patch("/me/children/{child_id}", response_model=ChildResponse)
+async def update_child(
+    child_id: int,
+    child_update: ChildUpdate,
+    current_user: CurrentUserDep,
+    db: AsyncSessionDep,
+) -> Child:
+    """Меняет данные ребёнка. Доступно только родителю этого ребёнка."""
+    child = await db.get(Child, child_id)
+    if child is None or child.parent_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ребёнок не найден",
+        )
+
+    for field, value in child_update.model_dump(exclude_unset=True).items():
+        setattr(child, field, value)
+    await db.commit()
+    await db.refresh(child)
+    return child
+
+
+@router.delete("/me/children/{child_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_child(
+    child_id: int,
+    current_user: CurrentUserDep,
+    db: AsyncSessionDep,
+):
+    """Удаляет ребёнка. Доступно только родителю этого ребёнка."""
+    child = await db.get(Child, child_id)
+    if child is None or child.parent_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ребёнок не найден",
+        )
+    await db.delete(child)
+    await db.commit()

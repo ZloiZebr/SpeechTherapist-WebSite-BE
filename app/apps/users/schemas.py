@@ -1,3 +1,5 @@
+from datetime import date
+
 from pydantic import BaseModel, Field, ConfigDict, EmailStr, SecretStr
 from typing import Annotated, Literal
 
@@ -36,3 +38,25 @@ class UserProfileUpdate(BaseModel):
 class PasswordChange(BaseModel):
   old_password: SecretStr
   new_password: Annotated[SecretStr, Field(min_length=8)]
+
+class ChildCreate(BaseModel):
+    name: Annotated[str, Field(min_length=1, max_length=100)]
+    surname: Annotated[str, Field(min_length=1, max_length=100)]
+    birth_date: Annotated[date, Field(description="Дата рождения ребёнка")]
+
+
+class ChildUpdate(BaseModel):
+    """Опциональные поля — меняется только то, что передано."""
+    name: Annotated[str, Field(min_length=1, max_length=100)] | None = None
+    surname: Annotated[str, Field(min_length=1, max_length=100)] | None = None
+    birth_date: date | None = None
+
+
+class ChildResponse(BaseModel):
+    id: int
+    name: str
+    surname: str
+    birth_date: date
+    age: int
+
+    model_config = ConfigDict(from_attributes=True)

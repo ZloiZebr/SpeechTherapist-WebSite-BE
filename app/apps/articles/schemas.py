@@ -42,14 +42,25 @@ class ArticleResponse(BaseModel):
 
 
 class ArticleShortResponse(BaseModel):
-  """Краткий вариант для списков — без полного content."""
-  id: int
-  slug: str
-  title: str
-  summary: str | None
-  cover_image_url: str | None
-  is_published: bool
-  published_at: datetime | None
-  author_id: int
+    """Краткий вариант для списков — без полного content."""
+    id: int
+    slug: str
+    title: str
+    summary: str | None
+    cover_image_url: str | None
+    is_published: bool
+    published_at: datetime | None
+    author_id: int
+    likes_count: int
+    views_count: int
 
-  model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(from_attributes=True)
+
+class PaginatedArticles(BaseModel):
+    page: int
+    size: int
+    total: int
+    articles: list[ArticleShortResponse]
+    
+class Config:
+  orm_mode = True  # Добавляем эту строку

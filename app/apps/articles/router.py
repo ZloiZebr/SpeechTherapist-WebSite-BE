@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
+from fastapi import Query
 
 from app.apps.articles.models import Article, ArticleLike
 from app.apps.articles.schemas import (
@@ -10,6 +11,7 @@ from app.apps.articles.schemas import (
   ArticleResponse,
   ArticleShortResponse,
   ArticleUpdate,
+  PaginatedArticles,
 )
 from app.apps.articles.utils import (
   get_article_or_404,
@@ -24,20 +26,80 @@ router = APIRouter(prefix="/articles", tags=["articles"])
 
 
 # Список опубликованных статей (публичный)
+
+
 @router.get("")
-async def get_articles(db: AsyncSessionDep) -> list[ArticleShortResponse]:
-  likes_sq = likes_count_subquery()
-  rows = await db.execute(
-    select(Article, func.coalesce(likes_sq.c.likes_count, 0).label("likes_count"))
-    .outerjoin(likes_sq, likes_sq.c.article_id == Article.id)
-    .where(Article.is_published.is_(True))
-    .order_by(Article.published_at.desc().nullslast(), Article.created_at.desc())
-  )
-  result = []
-  for article, likes_count in rows:
-    article.likes_count = likes_count  # вычисляемое поле — дописываем объекту
-    result.append(article)
-  return result
+async def get_articles(
+    db: AsyncSessionDep,
+    is_published: bool | None = None,
+    current_user: CurrentUserOptionalDep = None,
+    page: int = Query(1, ge=1),
+    size: int = Query(10, ge=1, le=50),
+    sort_by_views: bool = False
+) -> PaginatedArticles:
+    # Проверяем права доступа
+    if is_published is False and (
+        current_user is None or current_user.role != "admin"
+    ):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail="Доступ запрещен"
+        )
+    
+    likes_sq = likes_count_subquery()
+    
+    # Создаем основной запрос
+    query = select(
+        Article,
+        func.coalesce(likes_sq.c.likes_count, 0).label("likes_count"),
+        Article.views_count
+    ).outerjoin(
+        likes_sq, likes_sq.c.article_id == Article.id
+    )
+    
+    # Фильтрация по публикации
+    if is_published is not None:
+        query = query.where(Article.is_published == is_published)
+    else:
+        query = query.where(Article.is_published.is_(True))
+    
+    # Сортировка
+    if sort_by_views:
+        query = query.order_by(Article.views_count.desc())
+    else:
+        query = query.order_by(
+            Article.published_at.desc().nullslast(),
+            Article.created_at.desc()
+        )
+    
+    # Пагинация
+    paginated_query = query.offset((page - 1) * size).limit(size)
+    
+    # Получаем статьи
+    rows = await db.execute(paginated_query)
+    result = []
+    for article, likes_count, views_count in rows:
+        article.likes_count = likes_count
+        article.views_count = views_count
+        result.append(article)
+    
+    # Создаем отдельный запрос для подсчета общего количества
+    count_query = select(func.count(Article.id)).where(
+        Article.is_published.is_(True)
+    )
+    
+    if is_published is not None:
+        count_query = count_query.where(Article.is_published == is_published)
+    
+    total_count = await db.scalar(count_query)
+    
+    return PaginatedArticles(
+        page=page,
+        size=size,
+        total=total_count,
+        articles=result
+    )
+
 
 
 # Детальная статья (публичная, черновик видит только админ)

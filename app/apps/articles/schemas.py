@@ -37,6 +37,9 @@ class ArticleResponse(BaseModel):
   author_id: int
   created_at: datetime
   updated_at: datetime
+  views_count: int
+  likes_count: int
+  is_liked_by_me: bool = False
 
   model_config = ConfigDict(from_attributes=True)
 

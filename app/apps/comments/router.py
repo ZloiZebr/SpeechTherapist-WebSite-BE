@@ -3,10 +3,10 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-
+from app.apps.articles.models import Article
 from app.apps.articles.utils import get_article_or_404
 from app.apps.comments.models import Comment, CommentVote
-from app.apps.comments.schemas import CommentCreate, CommentResponse, CommentUpdate
+from app.apps.comments.schemas import CommentModerationResponse, CommentCreate, CommentResponse, CommentUpdate
 from app.apps.comments.utils import (
   author_name_expr,
   build_author_name,
@@ -77,12 +77,26 @@ async def fetch_comments_with_counts(
 async def get_pending_comments(
   db: AsyncSessionDep,
   _: CurrentAdminDep,
-) -> list[CommentResponse]:
+) -> list[CommentModerationResponse]:
   raw = await fetch_comments_with_counts(db, Comment.is_approved.is_(False))
-  return [
-    build_comment_response(item["comment"], item["author_name"], item["likes"], item["dislikes"], None)
-    for item in raw
-  ]
+
+  # названия и slug статей одним запросом по всем id из очереди
+  article_ids = {item["comment"].article_id for item in raw}
+  articles_by_id: dict[int, Article] = {}
+  if article_ids:
+    rows = await db.execute(select(Article).where(Article.id.in_(article_ids)))
+    articles_by_id = {a.id: a for a in rows.scalars().all()}
+
+  result = []
+  for item in raw:
+    comment = item["comment"]
+    article = articles_by_id.get(comment.article_id)
+    result.append({
+      **build_comment_response(comment, item["author_name"], item["likes"], item["dislikes"], None),
+      "article_title": article.title if article else "Статья удалена",
+      "article_slug": article.slug if article else "",
+    })
+  return result
 
 
 # Список комментариев к статье (публичный, черновик — только админ)

@@ -26,3 +26,7 @@ class CommentResponse(BaseModel):
   is_liked_by_me: bool = False
   is_disliked_by_me: bool = False
   is_approved: bool = False
+
+class CommentModerationResponse(CommentResponse):
+  article_title: str
+  article_slug: str

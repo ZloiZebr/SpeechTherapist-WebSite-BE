@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import exists, select
@@ -22,7 +22,7 @@ def day_bounds(working_day: WorkingDay) -> tuple[datetime, datetime]:
 
 async def get_busy_intervals(db: AsyncSession, working_day: WorkingDay) -> list[tuple[datetime, datetime]]:
   """
-  Занятые интервалы дня — активные брони (ожидание и подтвержденные).
+  Занятые интервалы дня — активные брони + перерыв после каждой.
   """
   bookings = (await db.scalars(
     select(Booking).where(
@@ -33,12 +33,14 @@ async def get_busy_intervals(db: AsyncSession, working_day: WorkingDay) -> list[
 
   return sorted(
     [
-      (b.scheduled_at.astimezone(TZ), b.end_at.astimezone(TZ))
+      (
+        b.scheduled_at.astimezone(TZ),
+        b.end_at.astimezone(TZ) + timedelta(minutes=working_day.break_minutes),
+      )
       for b in bookings
     ],
     key=lambda interval: interval[0],
   )
-
 
 def get_free_intervals(
   working_day: WorkingDay,

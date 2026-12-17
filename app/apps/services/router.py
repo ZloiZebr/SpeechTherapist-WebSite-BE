@@ -8,6 +8,7 @@ from app.apps.users.dependencies import CurrentAdminDep, CurrentUserDep
 from app.core.db.dependencies import AsyncSessionDep
 from app.apps.users.models import User
 from app.apps.services.utils import create_user_service
+from app.apps.booking.models import Booking, BookingStatus
 from app.apps.services.models import BaseService, UserService
 from app.apps.services.schemas import (
   AddUserService,
@@ -265,3 +266,40 @@ async def get_user_services(
 
   user_services = (await db.scalars(stmt)).all()
   return list(user_services)
+
+# удаление оформленной услуги текущим пользователем
+# защищенный эндпоинт
+@router.delete("/user/{user_service_id}", status_code=status.HTTP_200_OK)
+async def delete_user_service(
+  user_service_id: int,
+  current_user: CurrentUserDep,
+  db: AsyncSessionDep,
+) -> dict:
+  """
+  Удаляет оформленную услугу текущего пользователя.
+  Запрещено при активных бронированиях (pending/confirmed).
+  """
+  user_service_db = await db.scalar(
+    select(UserService).where(
+      UserService.id == user_service_id,
+      UserService.user_id == current_user.id,
+    )
+  )
+  if user_service_db is None:
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Услуга не найдена")
+
+  active_booking = await db.scalar(
+    select(Booking).where(
+      Booking.user_service_id == user_service_db.id,
+      Booking.status.in_([BookingStatus.PENDING, BookingStatus.CONFIRMED]),
+    )
+  )
+  if active_booking is not None:
+    raise HTTPException(
+      status_code=status.HTTP_409_CONFLICT,
+      detail="Сначала отмените активные бронирования по этой услуге",
+    )
+
+  await db.delete(user_service_db)
+  await db.commit()
+  return {"detail": "Услуга удалена"}

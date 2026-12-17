@@ -211,7 +211,14 @@ async def cancel_booking(
       detail="Эту бронь уже нельзя отменить",
     )
 
-  if booking.scheduled_at <= datetime.now(UTC) + timedelta(hours=24):
+  # приводим к зоне проекта — как в create_booking и update_booking
+  scheduled_at = (
+    booking.scheduled_at.replace(tzinfo=TZ)
+    if booking.scheduled_at.tzinfo is None
+    else booking.scheduled_at.astimezone(TZ)
+  )
+
+  if scheduled_at <= datetime.now(TZ) + timedelta(hours=24):
     raise HTTPException(
       status_code=status.HTTP_409_CONFLICT,
       detail="Отменить занятие можно не позднее чем за 24 часа до его начала",
@@ -223,7 +230,6 @@ async def cancel_booking(
 
   await db.commit()
   return {"detail": "Бронирование отменено, занятие возвращено на баланс"}
-
 
 # ---------- Админские эндпоинты ----------
 

@@ -79,7 +79,7 @@ async def create_working_days(
 
 
 # список рабочих дней с фильтром
-@router.get("/", response_model=list[WorkingDayResponse])
+@router.get("", response_model=list[WorkingDayResponse])
 async def get_working_days(
   _: CurrentAdminDep,
   db: AsyncSessionDep,

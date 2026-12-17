@@ -55,6 +55,7 @@ class BookingResponse(BaseModel):
     scheduled_at: Annotated[datetime, Field(description="Дата и время занятия")]
     status: Annotated[BookingStatus, Field(description="Статус бронирования")]
     notes: Annotated[str | None, Field(description="Комментарий/заметка")]
+    end_at: Annotated[datetime, Field(description="Окончание занятия")]
 
     model_config = ConfigDict(from_attributes=True)
 

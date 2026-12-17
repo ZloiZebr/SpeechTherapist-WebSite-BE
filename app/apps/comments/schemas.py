@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -26,7 +27,12 @@ class CommentResponse(BaseModel):
   is_liked_by_me: bool = False
   is_disliked_by_me: bool = False
   is_approved: bool = False
+  is_deleted: bool = False
+  deletion_reason: str | None = None
 
 class CommentModerationResponse(CommentResponse):
   article_title: str
   article_slug: str
+
+class CommentDelete(BaseModel):
+  reason: Annotated[str | None, Field(max_length=500)] = None

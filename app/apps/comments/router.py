@@ -6,7 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from app.apps.articles.models import Article
 from app.apps.articles.utils import get_article_or_404
 from app.apps.comments.models import Comment, CommentVote
-from app.apps.comments.schemas import CommentModerationResponse, CommentCreate, CommentResponse, CommentUpdate
+from app.apps.comments.schemas import CommentDelete, CommentModerationResponse, CommentCreate, CommentResponse, CommentUpdate
 from app.apps.comments.utils import (
   author_name_expr,
   build_author_name,
@@ -40,12 +40,13 @@ def build_comment_response(
     "created_at": comment.created_at,
     "updated_at": comment.updated_at,
     "is_approved": comment.is_approved,
+    "is_deleted": comment.is_deleted,
+    "deletion_reason": comment.deletion_reason,
     "likes_count": likes,
     "dislikes_count": dislikes,
     "is_liked_by_me": user_vote is True,
     "is_disliked_by_me": user_vote is False,
   }
-
 
 async def fetch_comments_with_counts(
   db: AsyncSessionDep,
@@ -78,7 +79,10 @@ async def get_pending_comments(
   db: AsyncSessionDep,
   _: CurrentAdminDep,
 ) -> list[CommentModerationResponse]:
-  raw = await fetch_comments_with_counts(db, Comment.is_approved.is_(False))
+  raw = await fetch_comments_with_counts(
+    db,
+    Comment.is_approved.is_(False) & Comment.is_deleted.is_(False),
+  )
 
   # названия и slug статей одним запросом по всем id из очереди
   article_ids = {item["comment"].article_id for item in raw}
@@ -110,12 +114,15 @@ async def get_comments(
   if not article.is_published and (current_user is None or current_user.role != "admin"):
     raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Статья не найдена")
 
-  # одобренные видят все; свои скрытые — автор; все скрытые — админ
-  visible_condition = Comment.is_approved.is_(True)
+  # одобренные видят все; свои — автор (в том числе отклонённые, с причиной); всё — админ
+  visible_condition = Comment.is_approved.is_(True) & Comment.is_deleted.is_(False)
   if current_user is not None:
-    visible_condition = visible_condition | (
-      (Comment.user_id == current_user.id) | (current_user.role == "admin")
-    )
+    if current_user.role == "admin":
+      # админ видит все комментарии статьи, включая удалённые
+      visible_condition = Comment.article_id == article.id
+    else:
+      # обычный пользователь: одобренные + только свои (даже удалённые — с плашкой причины)
+      visible_condition = visible_condition | (Comment.user_id == current_user.id)
 
   raw = await fetch_comments_with_counts(
     db,
@@ -197,14 +204,16 @@ async def update_comment(
 async def delete_comment(
   comment_id: int,
   db: AsyncSessionDep,
-  current_user: CurrentUserDep,
+  admin: CurrentAdminDep,
+  payload: CommentDelete | None = None,
 ) -> None:
-  comment = await get_comment_or_404(comment_id, db)
-  ensure_can_edit(comment, current_user)
+  comment = await db.scalar(select(Comment).where(Comment.id == comment_id))
+  if comment is None:
+    raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Комментарий не найден")
 
-  await db.delete(comment)
+  comment.is_deleted = True
+  comment.deletion_reason = payload.reason if payload and payload.reason else None
   await db.commit()
-
 
 # Одобрить комментарий (только админ)
 @router.patch("/comments/{comment_id}/approve")

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Text, UniqueConstraint, func, text
+from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db.base import int_pk
@@ -26,6 +26,8 @@ class Comment(Base):
   )
   is_approved: Mapped[bool] = mapped_column(default=False, server_default=text("False"))
   approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+  is_deleted: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
+  deletion_reason: Mapped[str | None] = mapped_column(String(500))
 
 
 class CommentVote(Base):

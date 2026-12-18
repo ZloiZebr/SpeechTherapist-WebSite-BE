@@ -10,11 +10,11 @@ async def send_answer_email(to_email: str, name: str, question: str, answer: str
   """Письмо с ответом логопеда автору вопроса."""
   body = (
     f"Здравствуйте, {name}!\n\n"
-    f"Вы задавали вопрос на сайте логопеда:\n"
+    f"Вы задавали вопрос на сайте логопеда Никитцевой Дарьи:\n"
     f"«{question}»\n\n"
     f"Ответ:\n{answer}\n\n"
     f"С уважением,\n"
-    f"администрация сайта"
+    f"Администрация сайта"
   )
   message = MIMEText(body, "plain", "utf-8")
   message["From"] = formataddr(("Сайт логопеда", settings.EMAIL_FROM))

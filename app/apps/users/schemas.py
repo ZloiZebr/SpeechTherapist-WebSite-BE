@@ -63,3 +63,22 @@ class ChildResponse(BaseModel):
     birth_date: Annotated[date, Field(description="Дата рождения")]
 
     model_config = ConfigDict(from_attributes=True)
+
+class ChildAdminResponse(BaseModel):
+    id: int
+    name: str
+    surname: str
+    birth_date: date
+    age: int  # подтянется из hybrid_property
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class UserAdminResponse(UserResponse):
+    children: list[ChildAdminResponse] = []
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AdminUserStatusUpdate(BaseModel):
+    is_active: Annotated[bool, Field(description="Новое состояние: активен или заблокирован")]

@@ -5,19 +5,120 @@ import jwt
 from fastapi import APIRouter, Body, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import delete, func, select
+from sqlalchemy.orm import selectinload
 
 from app.apps.users.auth import authenticate_user, create_access_token, create_refresh_token, hash_password, verify_password
 from app.apps.users.dependencies import CurrentAdminDep, CurrentUserDep
 from app.core.db.dependencies import AsyncSessionDep
 from app.apps.users.models import RefreshSession, User, Child
-from app.apps.users.schemas import AdminRoleUpdate, UserCreate, UserResponse, UserProfileUpdate, PasswordChange, ChildCreate, ChildResponse, ChildUpdate
+from app.apps.users.schemas import (
+    AdminRoleUpdate,
+    AdminUserStatusUpdate,
+    UserAdminResponse,
+    UserCreate,
+    UserResponse,
+    UserProfileUpdate,
+    PasswordChange,
+    ChildCreate,
+    ChildResponse,
+    ChildUpdate,
+)
 from app.core.config import settings
+
 
 router = APIRouter(
   prefix="/users",
   tags=["users"]
 )
 
+
+# ── Администрирование пользователей ──
+
+# список всех пользователей с детьми (только админ)
+@router.get("", response_model=list[UserAdminResponse])
+async def get_all_users(
+    db: AsyncSessionDep,
+    _: CurrentAdminDep,
+) -> list[UserAdminResponse]:
+    users = (
+        await db.scalars(
+            select(User)
+            .options(selectinload(User.children))  # иначе children не подгрузятся в async-сессии
+            .order_by(User.id)
+        )
+    ).all()
+    return list(users)
+
+
+# назначение / снятие роли администратора (только админ)
+@router.patch("/{user_id}/role", response_model=UserResponse)
+async def update_user_role(
+    user_id: int,
+    role_update: AdminRoleUpdate,
+    current_admin: CurrentAdminDep,
+    db: AsyncSessionDep,
+) -> UserResponse:
+    """
+    Назначает или снимает роль администратора. Доступно только администраторам.
+    """
+    if user_id == current_admin.id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нельзя менять собственную роль")
+
+    user = await db.get(User, user_id)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Пользователь не найден",
+        )
+
+    # Защита от снятия прав с последнего админа
+    if user.role == "admin" and role_update.role != "admin":
+        admin_count = await db.scalar(
+            select(func.count()).select_from(User).where(User.role == "admin")
+        )
+        if admin_count <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Нельзя снять роль с последнего администратора",
+            )
+
+    user.role = role_update.role
+    await db.commit()
+    await db.refresh(user)
+    return user
+
+
+# блокировка / разблокировка (только админ)
+@router.patch("/{user_id}/status", response_model=UserResponse)
+async def set_user_status(
+    user_id: int,
+    status_update: AdminUserStatusUpdate,
+    current_admin: CurrentAdminDep,
+    db: AsyncSessionDep,
+) -> UserResponse:
+    """
+    Блокирует (is_active=False) или разблокирует (is_active=True) пользователя.
+    При блокировке все refresh-сессии аннулируются.
+    """
+    if user_id == current_admin.id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Нельзя менять статус самому себе")
+
+    user = await db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
+    if user.role == "admin":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Администратора нельзя заблокировать этим эндпоинтом")
+
+    user.is_active = status_update.is_active
+    if not status_update.is_active:
+        # аннулируем refresh-сессии, чтобы заблокированный не остался в системе
+        await db.execute(delete(RefreshSession).where(RefreshSession.user_id == user.id))
+    await db.commit()
+    await db.refresh(user)
+    return user
+
+
+# ── Регистрация и аутентификация ──
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_user(user_create: UserCreate, db: AsyncSessionDep) -> UserResponse:
@@ -184,13 +285,9 @@ async def logout(
   return {"detail": "Successfully logged out from this session"}
 
 
-@router.get('/me')
-async def get_my_info(user: CurrentUserDep) -> UserResponse:
-  return user
+# ── Создание администратора ──
 
-
-# эндпоинт создания нового пользователя с правами администратора:
-@router.post("/admins", status_code=status.HTTP_201_CREATED)
+@router.post("/admins", status_code=status.HTTP_201_CREATED, response_model=UserResponse)
 async def create_admin(
   user_create: UserCreate,
   _: CurrentAdminDep,
@@ -212,46 +309,19 @@ async def create_admin(
   )
   db.add(db_new_user)
   await db.commit()
+  await db.refresh(db_new_user)
   return db_new_user
 
 
-# изменение роли существующего пользователя на админа
-@router.patch("/{user_id}/role", status_code=status.HTTP_200_OK)
-async def update_user_role(
-  user_id: int,
-  role_update: AdminRoleUpdate,
-  _: CurrentAdminDep,
-  db: AsyncSessionDep,
-) -> UserResponse:
-  """
-  Назначает или снимает роль администратора. Доступно только администраторам.
-  """
-  user = await db.get(User, user_id)
-  if user is None:
-    raise HTTPException(
-      status_code=status.HTTP_404_NOT_FOUND,
-      detail="Пользователь не найден",
-    )
+# ── Личный кабинет ──
 
-  # Защита от снятия прав с последнего админа
-  if user.role == "admin" and role_update.role != "admin":
-    admin_count = await db.scalar(
-      select(func.count()).select_from(User).where(User.role == "admin")
-    )
-    if admin_count <= 1:
-      raise HTTPException(
-        status_code=status.HTTP_409_CONFLICT,
-        detail="Нельзя снять роль с последнего администратора",
-      )
-
-  user.role = role_update.role
-  await db.commit()
+@router.get('/me', response_model=UserResponse)
+async def get_my_info(user: CurrentUserDep) -> UserResponse:
   return user
 
 
 # изменение своего профиля
-# защищенный эндпоинт
-@router.patch("/me")
+@router.patch("/me", response_model=UserResponse)
 async def update_my_profile(
   profile_update: UserProfileUpdate,  # name, surname — опциональные
   current_user: CurrentUserDep,
@@ -263,11 +333,11 @@ async def update_my_profile(
   for field, value in profile_update.model_dump(exclude_unset=True).items():
     setattr(current_user, field, value)
   await db.commit()
+  await db.refresh(current_user)
   return current_user
 
 
 # смена пароля
-# защищенный эндпоинт
 @router.post("/me/password")
 async def change_password(
   password_change: PasswordChange,  # old_password, new_password
@@ -284,43 +354,6 @@ async def change_password(
   await db.execute(delete(RefreshSession).where(RefreshSession.user_id == current_user.id))
   await db.commit()
   return {"status": "success", "message": "Пароль изменен, войдите заново"}
-
-
-# список всех пользователей
-# защищенный эндпоинт (только админ)
-@router.get("")
-async def get_all_users(
-  db: AsyncSessionDep,
-  _: CurrentAdminDep,
-) -> list[UserResponse]:
-  """
-  Возвращает всех пользователей (для администрирования).
-  """
-  users = (await db.scalars(select(User).order_by(User.id))).all()
-  return list(users)
-
-
-# блокировка пользователя (мягкая деактивация)
-# защищенный эндпоинт (только админ)
-@router.delete("/{user_id}")
-async def deactivate_user(
-  user_id: int,
-  db: AsyncSessionDep,
-  _: CurrentAdminDep,
-) -> dict:
-  """
-  Деактивирует пользователя: вход запрещен, существующие refresh-сессии аннулируются.
-  """
-  user_db = await db.get(User, user_id)
-  if user_db is None:
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
-  if user_db.role == "admin":
-    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Администратора нельзя заблокировать этим эндпоинтом")
-
-  user_db.is_active = False
-  await db.execute(delete(RefreshSession).where(RefreshSession.user_id == user_db.id))
-  await db.commit()
-  return {"status": "success", "message": "Пользователь деактивирован"}
 
 
 # ── Дети текущего пользователя ──

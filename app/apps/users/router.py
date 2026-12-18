@@ -7,10 +7,10 @@ from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import delete, func, select
 
 from app.apps.users.auth import authenticate_user, create_access_token, create_refresh_token, hash_password, verify_password
-from app.apps.users.dependencies import CurrentAdminDep, CurrentUserDep 
+from app.apps.users.dependencies import CurrentAdminDep, CurrentUserDep
 from app.core.db.dependencies import AsyncSessionDep
 from app.apps.users.models import RefreshSession, User, Child
-from app.apps.users.schemas import AdminRoleUpdate, UserCreate, UserResponse,UserProfileUpdate, PasswordChange, ChildCreate, ChildResponse, ChildUpdate
+from app.apps.users.schemas import AdminRoleUpdate, UserCreate, UserResponse, UserProfileUpdate, PasswordChange, ChildCreate, ChildResponse, ChildUpdate
 from app.core.config import settings
 
 router = APIRouter(
@@ -21,21 +21,19 @@ router = APIRouter(
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_user(user_create: UserCreate, db: AsyncSessionDep) -> UserResponse:
-  
-  """ Регистрирует нового пользователя с ролью 'client'."""
-
+  """Регистрирует нового пользователя с ролью 'client'."""
 
   db_existing_user = await db.scalar(
     select(User).where(User.email == user_create.email)
   )
   if db_existing_user is not None:
     raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
-  
-    # Создание объекта пользователя с хешированным паролем
+
+  # Создание объекта пользователя с хешированным паролем
   db_new_user = User(
     email=user_create.email,
     hashed_password=hash_password(user_create.password.get_secret_value()),
-    name=user_create.name, 
+    name=user_create.name,
     surname=user_create.surname,
     role="client"
   )
@@ -123,7 +121,7 @@ async def refresh_token(
 
   jti: str | None = payload.get("jti")
 
-  stmt = select(RefreshSession).where(RefreshSession.jti == jti) # Быстрый поиск благодаря index=True
+  stmt = select(RefreshSession).where(RefreshSession.jti == jti)  # Быстрый поиск благодаря index=True
   refresh_session = await db.scalar(stmt)
 
   # Если токена нет в базе — значит он либо уже использован и удалён, либо это подделка.
@@ -144,7 +142,7 @@ async def refresh_token(
 
   # Генерируем новую пару
   new_access_token = create_access_token({"sub": str(user.id), "role": user.role})
-  new_refresh_token, new_jti = create_refresh_token({"sub": str(user.id)}) # Ротация
+  new_refresh_token, new_jti = create_refresh_token({"sub": str(user.id)})  # Ротация
 
   # Записываем новый jti в базу
   db.add(RefreshSession(user_id=user.id, jti=new_jti))
@@ -171,7 +169,7 @@ async def logout(
       jwt=refresh_token,
       key=settings.SECRET_KEY,
       algorithms=[settings.ALGORITHM],
-      options={"verify_exp": False} # Позволяем разлогиниться, даже если токен уже просрочен
+      options={"verify_exp": False}  # Позволяем разлогиниться, даже если токен уже просрочен
     )
     jti: str | None = payload.get("jti")
   except jwt.PyJWTError:
@@ -190,10 +188,11 @@ async def logout(
 async def get_my_info(user: CurrentUserDep) -> UserResponse:
   return user
 
-# эндпоинт создания пового пользователя с правами администратора:
+
+# эндпоинт создания нового пользователя с правами администратора:
 @router.post("/admins", status_code=status.HTTP_201_CREATED)
 async def create_admin(
-  user_create: UserCreate,  
+  user_create: UserCreate,
   _: CurrentAdminDep,
   db: AsyncSessionDep,
 ) -> UserResponse:
@@ -214,6 +213,7 @@ async def create_admin(
   db.add(db_new_user)
   await db.commit()
   return db_new_user
+
 
 # изменение роли существующего пользователя на админа
 @router.patch("/{user_id}/role", status_code=status.HTTP_200_OK)
@@ -247,6 +247,7 @@ async def update_user_role(
   user.role = role_update.role
   await db.commit()
   return user
+
 
 # изменение своего профиля
 # защищенный эндпоинт
@@ -284,6 +285,7 @@ async def change_password(
   await db.commit()
   return {"status": "success", "message": "Пароль изменен, войдите заново"}
 
+
 # список всех пользователей
 # защищенный эндпоинт (только админ)
 @router.get("")
@@ -320,11 +322,14 @@ async def deactivate_user(
   await db.commit()
   return {"status": "success", "message": "Пользователь деактивирован"}
 
+
+# ── Дети текущего пользователя ──
+
 @router.get("/me/children", response_model=list[ChildResponse])
-async def get_my_children(
+async def get_my_children_list(
     current_user: CurrentUserDep,
     db: AsyncSessionDep,
-) -> list[Child]:
+) -> list[ChildResponse]:
     """Возвращает всех детей текущего пользователя."""
     children = (
         await db.scalars(
@@ -341,7 +346,7 @@ async def create_child(
     child_create: ChildCreate,
     current_user: CurrentUserDep,
     db: AsyncSessionDep,
-) -> Child:
+) -> ChildResponse:
     """Добавляет ребёнка текущему пользователю."""
     if child_create.birth_date > date.today():
         raise HTTPException(
@@ -367,7 +372,7 @@ async def update_child(
     child_update: ChildUpdate,
     current_user: CurrentUserDep,
     db: AsyncSessionDep,
-) -> Child:
+) -> ChildResponse:
     """Меняет данные ребёнка. Доступно только родителю этого ребёнка."""
     child = await db.get(Child, child_id)
     if child is None or child.parent_id != current_user.id:

@@ -53,10 +53,13 @@ class ChildUpdate(BaseModel):
 
 
 class ChildResponse(BaseModel):
-    id: int
-    name: str
-    surname: str
-    birth_date: date
-    age: int
+    """
+    Данные ребёнка пользователя.
+    """
+    id: Annotated[int, Field(description="Идентификатор ребёнка")]
+    parent_id: Annotated[int, Field(description="ID родителя (пользователя)")]
+    surname: Annotated[str, Field(description="Фамилия")]
+    name: Annotated[str, Field(description="Имя")]
+    birth_date: Annotated[date, Field(description="Дата рождения")]
 
     model_config = ConfigDict(from_attributes=True)

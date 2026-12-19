@@ -41,3 +41,6 @@ class ReviewsFilterParams(BaseModel):
     Literal["newest", "rating_desc", "rating_asc"],
     Query(description="Порядок отзывов: rating_desc — сначала лучшие (по умолчанию), newest — сначала новые, rating_asc — сначала худшие"),
   ] = "rating_desc"
+
+class ReviewRejectRequest(BaseModel):
+  reason: str = Field(..., min_length=5, max_length=500, description="Причина отклонения отзыва")

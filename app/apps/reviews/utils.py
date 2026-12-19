@@ -20,6 +20,10 @@ async def has_attended_lesson(user_id: int, db: AsyncSession) -> bool:
   )
   return booking_id is not None
 
+async def has_review(user_id: int, db: AsyncSession) -> bool:
+  """Оставлял ли пользователь отзыв (один на пользователя по констрейнту)."""
+  review_id = await db.scalar(select(Review.id).where(Review.user_id == user_id))
+  return review_id is not None
 
 async def get_review_or_404(review_id: int, db: AsyncSession) -> Review:
   """Возвращает отзыв по id или бросает 404."""

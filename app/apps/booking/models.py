@@ -24,7 +24,9 @@ class Booking(Base):
   __tablename__ = "bookings"
 
   id: Mapped[int_pk]
-  user_service_id: Mapped[int] = mapped_column(ForeignKey("user_services.id", ondelete="CASCADE"))
+  user_service_id: Mapped[int] = mapped_column(
+        ForeignKey("user_services.id", ondelete="CASCADE"),
+    )
 
   # ребёнок, для которого занятие (выбирается при бронировании)
   child_id: Mapped[int | None] = mapped_column(ForeignKey("children.id"))

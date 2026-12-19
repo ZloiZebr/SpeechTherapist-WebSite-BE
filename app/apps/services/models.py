@@ -48,7 +48,11 @@ class UserService(Base):
 
     user: Mapped["User"] = relationship(back_populates="services")
     service: Mapped["BaseService"] = relationship(back_populates="user_services")
-    bookings: Mapped[list["Booking"]] = relationship(back_populates="user_service")
+    bookings: Mapped[list["Booking"]] = relationship(
+        back_populates="user_service",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
     # остаток занятий не может уйти в минус — база сама откажет при ошибке в логике
     __table_args__ = (CheckConstraint("remaining_quantity >= 0", name="ck_user_services_remaining_nonnegative"),)

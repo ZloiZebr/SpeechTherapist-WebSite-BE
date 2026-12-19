@@ -7,10 +7,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.apps.comments.utils import author_name_expr, build_author_name
+from app.apps.reviews.utils import has_review
 from app.apps.reviews.models import Review, ReviewVote
 from app.apps.reviews.schemas import (
   RatingSummaryResponse,
   ReviewCreate,
+  ReviewRejectRequest,
   ReviewResponse,
   ReviewUpdate,
   ReviewsFilterParams,
@@ -64,6 +66,19 @@ async def fetch_reviews_with_counts(
     for review, author_name, likes, dislikes in rows
   ]
 
+@router.get("/reviews/pending")
+async def get_pending_reviews(
+  db: AsyncSessionDep,
+  _: CurrentAdminDep,
+) -> list[ReviewResponse]:
+  raw = await fetch_reviews_with_counts(
+    db,
+    Review.is_approved.is_(False) & Review.rejection_reason.is_(None),
+  )
+  return [
+    build_review_response(item["review"], item["author_name"], item["likes"], item["dislikes"], None)
+    for item in raw
+  ] 
 
 # Средний рейтинг логопеда (публичный) — объявлено РАНЬШЕ /reviews/{review_id}!
 @router.get("/reviews/rating")
@@ -79,7 +94,10 @@ async def get_pending_reviews(
   db: AsyncSessionDep,
   _: CurrentAdminDep,
 ) -> list[ReviewResponse]:
-  raw = await fetch_reviews_with_counts(db, Review.is_approved.is_(False))
+  raw = await fetch_reviews_with_counts(
+    db,
+    Review.is_approved.is_(False) & Review.rejection_reason.is_(None),
+  )
   return [
     build_review_response(item["review"], item["author_name"], item["likes"], item["dislikes"], None)
     for item in raw
@@ -120,6 +138,13 @@ async def get_reviews(
     )
   return result
 
+@router.get("/reviews/can-create")
+async def can_create_review(
+  db: AsyncSessionDep,
+  current_user: CurrentUserDep,
+) -> dict:
+  can = await has_attended_lesson(current_user.id, db) and not await has_review(current_user.id, db)
+  return {"can_create": can}
 
 # Создать отзыв (только посетивший занятие) — сразу уходит на модерацию
 @router.post("/reviews", status_code=status.HTTP_201_CREATED)
@@ -220,7 +245,7 @@ async def approve_review(
 @router.patch("/reviews/{review_id}/reject")
 async def reject_review(
   review_id: int,
-  reason: Annotated[str, Query(min_length=5, max_length=500)],
+  payload: ReviewRejectRequest,
   db: AsyncSessionDep,
   _: CurrentAdminDep,
 ) -> ReviewResponse:
@@ -229,7 +254,7 @@ async def reject_review(
     raise HTTPException(status.HTTP_409_CONFLICT, detail="Отзыв уже одобрен")
 
   review.is_approved = False
-  review.rejection_reason = reason
+  review.rejection_reason = payload.reason
   await db.commit()
   await db.refresh(review)
 

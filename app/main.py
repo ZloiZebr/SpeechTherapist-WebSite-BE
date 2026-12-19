@@ -10,6 +10,7 @@ from app.apps.working_days.router import router as working_days_router
 from app.apps.booking.router import router as booking_router
 from app.apps.services.router import router as services_router
 from app.apps.users.router import router as users_router
+from app.apps.stats.router import router as stats_router
 from fastapi.middleware.cors import CORSMiddleware
 
 
@@ -41,6 +42,7 @@ app.include_router(working_days_router)
 app.include_router(booking_router)
 app.include_router(services_router)
 app.include_router(users_router)
+app.include_router(stats_router)  
 
 
 # Корневой эндпоинт для проверки
